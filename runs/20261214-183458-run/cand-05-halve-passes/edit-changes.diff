@@ -1,0 +1,13 @@
+diff --git a/runtime/model.py b/runtime/model.py
+index 031dcd8..effddb2 100644
+--- a/runtime/model.py
++++ b/runtime/model.py
+@@ -34,7 +34,7 @@ class ToyModel:
+ 
+     def step(self, h, tok):
+         x = self.emb[tok] + 0.3 * h
+-        for _ in range(self.passes):
++        for _ in range(self.passes // 2):
+             x = self._stack(x)
+         h = 0.6 * h + 0.4 * x
+         logits = h @ self.out

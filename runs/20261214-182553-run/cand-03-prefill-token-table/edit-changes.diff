@@ -1,0 +1,27 @@
+diff --git a/runtime/model.py b/runtime/model.py
+index 2c5ae51..a77aca7 100644
+--- a/runtime/model.py
++++ b/runtime/model.py
+@@ -17,6 +17,8 @@ class ToyModel:
+         self.out = rng.standard_normal((d, vocab)) / np.sqrt(d)
+         # 权重在服务期间不变，转置副本只需在启动时做一次
+         self.wt = [np.ascontiguousarray(w.T) for w in self.w]
++        # prefill 里每个词元过网络的结果只取决于词元 id，启动时把整个词表算好
++        self.prefill_table = self._stack(self.emb)
+ 
+     def _layer(self, x, l):
+         return np.tanh(x @ self.wt[l])
+@@ -28,10 +30,10 @@ class ToyModel:
+ 
+     def prefill(self, tokens):
+         n = len(tokens)
+-        # 各词元彼此独立，整批过一遍网络，再按衰减权重求和
+-        x = self._stack(self.emb[np.asarray(tokens, dtype=np.intp)])
++        # 各词元彼此独立：先把相同词元的衰减权重累加起来，再对查找表加权求和
+         decay = DECAY ** np.arange(n - 1, -1, -1)
+-        return decay @ x
++        weights = np.bincount(np.asarray(tokens, dtype=np.intp), weights=decay, minlength=self.vocab)
++        return weights @ self.prefill_table
+ 
+     def step(self, h, tok):
+         x = self.emb[tok] + 0.3 * h

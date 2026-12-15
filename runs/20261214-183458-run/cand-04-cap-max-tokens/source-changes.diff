@@ -1,0 +1,30 @@
+diff --git a/runtime/model.py b/runtime/model.py
+index dd26520..031dcd8 100644
+--- a/runtime/model.py
++++ b/runtime/model.py
+@@ -15,10 +15,10 @@ class ToyModel:
+         self.emb = rng.standard_normal((vocab, d)) * 0.5
+         self.w = [rng.standard_normal((d, d)) * (1.2 / np.sqrt(d)) for _ in range(layers)]
+         self.out = rng.standard_normal((d, vocab)) / np.sqrt(d)
++        self.wt = [np.ascontiguousarray(w.T) for w in self.w]
+ 
+     def _layer(self, x, l):
+-        wt = np.ascontiguousarray(self.w[l].T)
+-        return np.tanh(x @ wt)
++        return np.tanh(x @ self.wt[l])
+ 
+     def _stack(self, x):
+         for l in range(self.layers):
+diff --git a/server.py b/server.py
+index f57bcfe..e60d991 100644
+--- a/server.py
++++ b/server.py
+@@ -14,7 +14,7 @@ from aiohttp import web
+ sys.path.insert(0, str(Path(__file__).parent))
+ from runtime.model import ToyModel  # noqa: E402
+ 
+-MAX_TOKENS_CAP = 512
++MAX_TOKENS_CAP = 8
+ 
+ 
+ async def health(request):

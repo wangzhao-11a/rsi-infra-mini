@@ -1,0 +1,6 @@
+{
+ "agent": "claude",
+ "agent_model": "sonnet",
+ "max_candidates": 8,
+ "patience": 3
+}

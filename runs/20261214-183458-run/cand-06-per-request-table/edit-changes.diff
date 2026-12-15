@@ -1,0 +1,18 @@
+diff --git a/runtime/model.py b/runtime/model.py
+index 031dcd8..03a12a7 100644
+--- a/runtime/model.py
++++ b/runtime/model.py
+@@ -27,10 +27,9 @@ class ToyModel:
+ 
+     def prefill(self, tokens):
+         n = len(tokens)
+-        h = np.zeros(self.d)
+-        for i, tok in enumerate(tokens):
+-            h += DECAY ** (n - 1 - i) * self._stack(self.emb[tok])
+-        return h
++        table = self._stack(self.emb)
++        weights = DECAY ** np.arange(n - 1, -1, -1)
++        return weights @ table[tokens]
+ 
+     def step(self, h, tok):
+         x = self.emb[tok] + 0.3 * h

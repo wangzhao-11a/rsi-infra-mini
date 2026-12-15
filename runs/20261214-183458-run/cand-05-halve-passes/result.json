@@ -1,0 +1,24 @@
+{
+  "n": 5,
+  "id": "halve-passes",
+  "hypothesis": "解码每步的迭代次数减半，后面几次迭代贡献很小。",
+  "expected": "TPOT 下降约一半",
+  "parent": "e86c6c9281d0",
+  "commit": "66f4564fcd69",
+  "tree": "82d0bfc53c48",
+  "changed": [
+    "runtime/model.py"
+  ],
+  "dir": "cand-05-halve-passes",
+  "l1": {
+    "identical": 0,
+    "tie_flips": 0,
+    "real": 6,
+    "max_drift": 0.3900960901980235
+  },
+  "verdict": "rejected",
+  "stage": "正确性",
+  "reason": "6 条回放与基线实质分叉",
+  "best_after": "e86c6c9281d0",
+  "edit_start_after": "e86c6c9281d0"
+}

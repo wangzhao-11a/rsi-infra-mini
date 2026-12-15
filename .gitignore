@@ -1,0 +1,6 @@
+__pycache__/
+.pytest_cache/
+workspace/
+runs/*
+!runs/20261214-182553-run/
+!runs/20261214-183458-run/

@@ -1,0 +1,13 @@
+diff --git a/server.py b/server.py
+index f57bcfe..e60d991 100644
+--- a/server.py
++++ b/server.py
+@@ -14,7 +14,7 @@ from aiohttp import web
+ sys.path.insert(0, str(Path(__file__).parent))
+ from runtime.model import ToyModel  # noqa: E402
+ 
+-MAX_TOKENS_CAP = 512
++MAX_TOKENS_CAP = 8
+ 
+ 
+ async def health(request):

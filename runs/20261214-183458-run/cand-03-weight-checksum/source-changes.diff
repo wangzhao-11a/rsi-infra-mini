@@ -1,0 +1,28 @@
+diff --git a/runtime/model.py b/runtime/model.py
+index dd26520..a9cac4b 100644
+--- a/runtime/model.py
++++ b/runtime/model.py
+@@ -15,10 +15,11 @@ class ToyModel:
+         self.emb = rng.standard_normal((vocab, d)) * 0.5
+         self.w = [rng.standard_normal((d, d)) * (1.2 / np.sqrt(d)) for _ in range(layers)]
+         self.out = rng.standard_normal((d, vocab)) / np.sqrt(d)
++        self.wt = [np.ascontiguousarray(w.T) for w in self.w]
+ 
+     def _layer(self, x, l):
+-        wt = np.ascontiguousarray(self.w[l].T)
+-        return np.tanh(x @ wt)
++        self.checksum = float(np.abs(self.w[l]).sum())
++        return np.tanh(x @ self.wt[l])
+ 
+     def _stack(self, x):
+         for l in range(self.layers):
+@@ -33,7 +34,8 @@ class ToyModel:
+         return h
+ 
+     def step(self, h, tok):
+-        x = self.emb[tok] + 0.3 * h
++        e = self.emb[tok]
++        x = e + 0.3 * h
+         for _ in range(self.passes):
+             x = self._stack(x)
+         h = 0.6 * h + 0.4 * x

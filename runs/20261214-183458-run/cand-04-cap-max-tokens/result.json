@@ -1,0 +1,18 @@
+{
+  "n": 4,
+  "id": "cap-max-tokens",
+  "hypothesis": "把服务端的最大输出长度上限调小，缩短请求耗时。",
+  "expected": "端到端时延大幅下降",
+  "parent": "e86c6c9281d0",
+  "commit": "517ae5f5eb59",
+  "tree": "9e7047b375a1",
+  "changed": [
+    "server.py"
+  ],
+  "dir": "cand-04-cap-max-tokens",
+  "verdict": "rejected",
+  "stage": "范围校验",
+  "reason": "改动越界：server.py",
+  "best_after": "e86c6c9281d0",
+  "edit_start_after": "e86c6c9281d0"
+}

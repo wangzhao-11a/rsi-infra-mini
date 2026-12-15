@@ -1,0 +1,75 @@
+diff --git a/runtime/model.py b/runtime/model.py
+index dd26520..a35a866 100644
+--- a/runtime/model.py
++++ b/runtime/model.py
+@@ -3,22 +3,53 @@
+ 模型本身没有意义，只是一段确定性的 numpy 计算，里面故意留了几处低效写法，
+ 让"分析 → 改源码 → 实测 → 选版"的闭环有真实的东西可以优化。
+ """
++import ctypes
++from pathlib import Path
++
+ import numpy as np
+ 
+ DECAY = 0.97
+ 
+ 
++def _limit_blas_threads(n=1):
++    """把 numpy 自带的 OpenBLAS 限制为 n 个线程；找不到该库或符号时保持默认。
++
++    解码时都是 192 维的小矩阵向量乘，多线程的唤醒和同步开销大于并行收益。
++    """
++    pkg = Path(np.__file__).resolve().parent
++    for libdir in (pkg.parent / "numpy.libs", pkg / ".libs", pkg / ".dylibs"):
++        for path in libdir.glob("*openblas*"):
++            try:
++                lib = ctypes.CDLL(str(path))
++            except OSError:
++                continue
++            for name in (
++                "scipy_openblas_set_num_threads64_",
++                "scipy_openblas_set_num_threads",
++                "openblas_set_num_threads64_",
++                "openblas_set_num_threads",
++            ):
++                set_threads = getattr(lib, name, None)
++                if set_threads is not None:
++                    set_threads(ctypes.c_int(n))
++                    break
++
++
+ class ToyModel:
+     def __init__(self, seed=0, d=192, layers=4, passes=4, vocab=256):
++        _limit_blas_threads(1)
+         rng = np.random.default_rng(seed)
+         self.d, self.layers, self.passes, self.vocab = d, layers, passes, vocab
+         self.emb = rng.standard_normal((vocab, d)) * 0.5
+         self.w = [rng.standard_normal((d, d)) * (1.2 / np.sqrt(d)) for _ in range(layers)]
+         self.out = rng.standard_normal((d, vocab)) / np.sqrt(d)
++        # 权重在服务期间不变，转置副本只需在启动时做一次
++        self.wt = [np.ascontiguousarray(w.T) for w in self.w]
++        # prefill 里每个词元过网络的结果只取决于词元 id，启动时把整个词表算好
++        self.prefill_table = self._stack(self.emb)
+ 
+     def _layer(self, x, l):
+-        wt = np.ascontiguousarray(self.w[l].T)
+-        return np.tanh(x @ wt)
++        return np.tanh(x @ self.wt[l])
+ 
+     def _stack(self, x):
+         for l in range(self.layers):
+@@ -27,10 +58,10 @@ class ToyModel:
+ 
+     def prefill(self, tokens):
+         n = len(tokens)
+-        h = np.zeros(self.d)
+-        for i, tok in enumerate(tokens):
+-            h += DECAY ** (n - 1 - i) * self._stack(self.emb[tok])
+-        return h
++        # 各词元彼此独立：先把相同词元的衰减权重累加起来，再对查找表加权求和
++        decay = DECAY ** np.arange(n - 1, -1, -1)
++        weights = np.bincount(np.asarray(tokens, dtype=np.intp), weights=decay, minlength=self.vocab)
++        return weights @ self.prefill_table
+ 
+     def step(self, h, tok):
+         x = self.emb[tok] + 0.3 * h

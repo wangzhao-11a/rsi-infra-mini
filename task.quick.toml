@@ -1,0 +1,35 @@
+# 冒烟用的快速配置：标定次数少，容差很粗，只用来检查流程是否走得通。
+
+workspace = "workspace"
+engine_template = "toy_engine"
+service_cmd = ["{python}", "server.py", "--port", "{port}"]
+allowed_paths = ["runtime/"]
+targets = ["e2e"]
+service_cpus = [4, 5]
+client_cpus = [8, 9]
+
+rounds = 3
+max_rounds = 5
+aa_comparisons = 2
+aa_guard_comparisons = 2
+tolerance_floor = 0.05
+
+[service_env]
+OPENBLAS_NUM_THREADS = "1"
+OMP_NUM_THREADS = "1"
+MKL_NUM_THREADS = "1"
+
+[[workloads]]
+name = "W0"
+desc = "主负载"
+role = "primary"
+prompt_len = 256
+max_tokens = 16
+requests = 6
+
+[[workloads]]
+name = "W1"
+desc = "短进长出"
+prompt_len = 8
+max_tokens = 48
+requests = 4

@@ -1,0 +1,33 @@
+diff --git a/runtime/model.py b/runtime/model.py
+index dd26520..2c5ae51 100644
+--- a/runtime/model.py
++++ b/runtime/model.py
+@@ -15,10 +15,11 @@ class ToyModel:
+         self.emb = rng.standard_normal((vocab, d)) * 0.5
+         self.w = [rng.standard_normal((d, d)) * (1.2 / np.sqrt(d)) for _ in range(layers)]
+         self.out = rng.standard_normal((d, vocab)) / np.sqrt(d)
++        # 权重在服务期间不变，转置副本只需在启动时做一次
++        self.wt = [np.ascontiguousarray(w.T) for w in self.w]
+ 
+     def _layer(self, x, l):
+-        wt = np.ascontiguousarray(self.w[l].T)
+-        return np.tanh(x @ wt)
++        return np.tanh(x @ self.wt[l])
+ 
+     def _stack(self, x):
+         for l in range(self.layers):
+@@ -27,10 +28,10 @@ class ToyModel:
+ 
+     def prefill(self, tokens):
+         n = len(tokens)
+-        h = np.zeros(self.d)
+-        for i, tok in enumerate(tokens):
+-            h += DECAY ** (n - 1 - i) * self._stack(self.emb[tok])
+-        return h
++        # 各词元彼此独立，整批过一遍网络，再按衰减权重求和
++        x = self._stack(self.emb[np.asarray(tokens, dtype=np.intp)])
++        decay = DECAY ** np.arange(n - 1, -1, -1)
++        return decay @ x
+ 
+     def step(self, h, tok):
+         x = self.emb[tok] + 0.3 * h

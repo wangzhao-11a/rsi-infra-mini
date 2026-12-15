@@ -1,0 +1,28 @@
+{
+  "n": 3,
+  "id": "weight-checksum",
+  "hypothesis": "每层计算前校验权重和，防止权重被意外改写。",
+  "expected": "开销可忽略",
+  "parent": "c0f5114a281a",
+  "commit": "223fff84a0e8",
+  "tree": "6f81b53e4352",
+  "changed": [
+    "runtime/model.py"
+  ],
+  "dir": "cand-03-weight-checksum",
+  "l1": {
+    "identical": 6,
+    "tie_flips": 0,
+    "real": 0,
+    "max_drift": 0.0
+  },
+  "screen": {
+    "e2e": 0.045126674998755334,
+    "limit": 0.017725464657497445
+  },
+  "verdict": "regress",
+  "stage": "快筛",
+  "reason": "端到端 45.13 ms，超过快筛上限 17.73 ms",
+  "best_after": "e86c6c9281d0",
+  "edit_start_after": "e86c6c9281d0"
+}

@@ -1,0 +1,241 @@
+"""裁判逻辑的单元测试。不需要起服务。"""
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from rsi import brief, repo
+from rsi.agents import AgentError, CommandAgent, parse_card
+from rsi.config import Config
+from rsi.controller import safe_id
+from rsi.correctness import check
+from rsi.loadgen import make_prompt
+from rsi.repo import out_of_scope
+from rsi.stats import CI, cis_from_rounds, judge, noise_from_aa, ratio_ci, tolerance
+
+TOL = {"ttft": 0.02, "tpot": 0.02, "e2e": 0.02}
+
+
+def _cis(e2e: CI, other: CI = CI(1.0, 0.99, 1.01, 3)) -> dict:
+    return {"ttft": other, "tpot": other, "e2e": e2e}
+
+
+def test_ratio_ci_brackets_a_clear_gain():
+    ci = ratio_ci([100.0, 101.0, 99.0], [80.0, 81.5, 79.0])
+    assert 0.78 < ci.ratio < 0.82
+    assert ci.lo < ci.ratio < ci.hi < 0.9
+
+
+def test_ratio_ci_is_wide_when_rounds_disagree():
+    ci = ratio_ci([100.0, 100.0, 100.0], [90.0, 110.0, 100.0])
+    assert ci.lo < 0.9 and ci.hi > 1.1
+
+
+def test_single_round_gives_no_evidence():
+    ci = ratio_ci([100.0], [50.0])
+    assert ci.lo == 0.0 and ci.hi == float("inf")
+    assert judge(_cis(ci), TOL, ["e2e"]) == "insufficient"
+
+
+def test_judge_three_states():
+    assert judge(_cis(CI(0.90, 0.88, 0.92, 3)), TOL, ["e2e"]) == "improve"
+    assert judge(_cis(CI(0.99, 0.97, 1.01, 3)), TOL, ["e2e"]) == "insufficient"
+    assert judge(_cis(CI(1.10, 1.05, 1.15, 3)), TOL, ["e2e"]) == "regress"
+
+
+def test_gain_inside_tolerance_is_not_an_improvement():
+    # 区间整体低于 1，但没有低过 1 − 容差
+    assert judge(_cis(CI(0.985, 0.981, 0.989, 5)), TOL, ["e2e"]) == "insufficient"
+
+
+def test_regression_on_any_metric_vetoes_a_target_gain():
+    cis = _cis(CI(0.80, 0.78, 0.82, 3))
+    cis["tpot"] = CI(1.20, 1.10, 1.30, 3)
+    assert judge(cis, TOL, ["e2e"]) == "regress"
+
+
+def test_noise_is_rms_of_log_ratios_around_zero():
+    # 同版本的真值是 1，系统性偏移也要算进噪声，所以不减均值
+    assert abs(noise_from_aa([np.exp(0.03)] * 6) - 0.03) < 1e-12
+    assert abs(noise_from_aa([np.exp(0.04), np.exp(-0.04)]) - 0.04) < 1e-12
+
+
+def test_tolerance_has_a_floor_and_narrows_with_rounds():
+    assert tolerance(0.0005, n_obs=18, rounds=3, floor=0.01) == 0.01
+    t3, t7 = tolerance(0.05, 18, 3, 0.01), tolerance(0.05, 18, 7, 0.01)
+    assert 0.05 < t3 < 0.08 and t7 < t3
+    assert abs(np.log1p(t3) / np.log1p(t7) - np.sqrt(7 / 3)) < 1e-9
+    # A/A 的轮数少，估计本身不确定，容差要更宽
+    assert tolerance(0.05, 6, 3, 0.01) > t3
+
+
+def test_tolerance_covers_95_percent_of_same_version_comparisons():
+    # 单次标定估出来的容差本身会偏大或偏小；对很多次标定取平均，覆盖率应当是 95%
+    rng = np.random.default_rng(1)
+    hits = []
+    for _ in range(2000):
+        tol = tolerance(noise_from_aa(np.exp(rng.normal(0, 0.05, 18))), 18, 3, 0.0)
+        hits.append(abs(np.exp(rng.normal(0, 0.05, 3).mean()) - 1) <= tol)
+    assert 0.93 < np.mean(hits) < 0.97
+
+
+def test_cis_from_rounds_pairs_by_round():
+    rounds = [{"a": {"ttft": 1.0, "tpot": 1.0, "e2e": 2.0}, "b": {"ttft": 0.5, "tpot": 1.0, "e2e": 1.0}}] * 3
+    cis = cis_from_rounds(rounds)
+    assert abs(cis["ttft"].ratio - 0.5) < 1e-12 and abs(cis["tpot"].ratio - 1.0) < 1e-12
+
+
+def _seq(tokens, gaps):
+    """造一条回放记录：每个位置第一名 logprob 为 -1，第二名比它低 gap。"""
+    return {"tokens": tokens, "tops": [[[t, -1.0], [0, -1.0 - g]] for t, g in zip(tokens, gaps)]}
+
+
+def test_identical_replay_passes():
+    ref = [_seq([5, 6, 7], [1.0, 1.0, 1.0])]
+    res = check(ref, ref, tie_eps=1e-6, drift_tol=1e-6)
+    assert res["ok"] and res["identical"] == 1 and res["tie_flips"] == 0
+
+
+def test_tie_flip_is_legal():
+    ref = [_seq([5, 6, 7], [1.0, 1e-9, 1.0])]
+    cand = [_seq([5, 9, 3], [1.0, 1e-9, 1.0])]
+    res = check(ref, cand, tie_eps=1e-6, drift_tol=1e-6)
+    assert res["ok"] and res["tie_flips"] == 1 and not res["real"]
+
+
+def test_real_divergence_fails():
+    ref = [_seq([5, 6, 7], [1.0, 0.5, 1.0])]
+    cand = [_seq([5, 9, 7], [1.0, 0.5, 1.0])]
+    res = check(ref, cand, tie_eps=1e-6, drift_tol=1e-6)
+    assert not res["ok"] and res["real"][0]["pos"] == 1
+
+
+def test_logprob_drift_fails_even_when_tokens_match():
+    ref = [_seq([5, 6], [1.0, 1.0])]
+    cand = [{"tokens": [5, 6], "tops": [[[5, -1.0], [0, -2.0]], [[6, -1.01], [0, -2.0]]]}]
+    assert not check(ref, cand, tie_eps=1e-6, drift_tol=1e-6)["ok"]
+
+
+def test_shorter_output_fails():
+    ref = [_seq([5, 6, 7], [1.0, 1.0, 1.0])]
+    cand = [_seq([5, 6], [1.0, 1.0])]
+    assert not check(ref, cand, tie_eps=1e-6, drift_tol=1e-6)["ok"]
+
+
+def test_out_of_scope():
+    assert out_of_scope(["runtime/model.py"], ["runtime/"]) == []
+    assert out_of_scope(["runtime/model.py", "server.py"], ["runtime/"]) == ["server.py"]
+    assert out_of_scope(["runtime_evil/x.py"], ["runtime/"]) == ["runtime_evil/x.py"]
+
+
+def test_card_is_the_last_json_object_with_an_id():
+    reply = '先看了 {"x": 1}。\n改完了。\n```json\n{"id": "cache-wt", "hypothesis": "缓存转置", "expected": "TPOT -50%"}\n```\n'
+    assert parse_card(reply) == {"id": "cache-wt", "hypothesis": "缓存转置", "expected": "TPOT -50%"}
+    assert parse_card("没有可做的改动了。") == {}
+
+
+def test_command_agent_contract(tmp_path):
+    """外部命令 Agent 的约定：任务书和上下文从环境变量给，改动留在工作区，假设卡写到指定路径。"""
+    ws, run_dir = tmp_path / "ws", tmp_path / "run"
+    ws.mkdir()
+    run_dir.mkdir()
+    brief_path = run_dir / "agent-01-brief.md"
+    brief_path.write_text("任务书", encoding="utf-8")
+    script = tmp_path / "agent.py"
+    script.write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "ctx = json.loads(Path(os.environ['RSI_CONTEXT']).read_text(encoding='utf-8'))\n"
+        "brief = Path(os.environ['RSI_BRIEF']).read_text(encoding='utf-8')\n"
+        "Path('edited.txt').write_text(f\"{ctx['round']}:{brief}\", encoding='utf-8')\n"
+        "Path(os.environ['RSI_CARD']).write_text(json.dumps({'id': 'from-cmd', 'hypothesis': 'h'}), encoding='utf-8')\n",
+        encoding="utf-8")
+    agent = CommandAgent(f'"{sys.executable}" "{script}"', run_dir)
+    card = agent.propose(ws, {"round": 1, "brief": str(brief_path)})
+    assert card == {"id": "from-cmd", "hypothesis": "h", "expected": ""}
+    assert (ws / "edited.txt").read_text(encoding="utf-8") == "1:任务书"
+
+    failing = CommandAgent(f'"{sys.executable}" -c "raise SystemExit(3)"', run_dir)
+    with pytest.raises(AgentError, match="退出码 3"):
+        failing.propose(ws, {"round": 1, "brief": str(brief_path)})
+
+
+def test_candidate_id_cannot_escape_its_directory():
+    assert safe_id("../../etc/passwd", 3) == "etc-passwd"
+    assert safe_id("", 3) == "cand-03" and safe_id(None, 3) == "cand-03"
+    assert safe_id("缓存 转置", 4) == "cand-04"
+
+
+def _fake_ctl(entries, stacked):
+    cfg = Config(service_cmd=["{python}", "server.py", "--port", "{port}"], allowed_paths=["runtime/"],
+                 service_env={"OPENBLAS_NUM_THREADS": "1"}, service_cpus=[4, 5], workloads=[
+        {"name": "W0", "role": "primary", "prompt_len": 256, "max_tokens": 16},
+        {"name": "W1", "prompt_len": 8, "max_tokens": 48}])
+    m = {"ttft": 0.040, "tpot": 0.0007, "e2e": 0.050}
+    return SimpleNamespace(cfg=cfg, best_metrics={"W0": m, "W1": m}, entries=entries, stacked=stacked)
+
+
+def test_brief_states_rules_and_feeds_back_history():
+    first = brief.render(_fake_ctl([], []), 1)
+    assert "`runtime/`" in first and "还没有。" in first and "40.00" in first
+    # 服务怎么启动要写明，否则 Agent 会去改环境里已经定死的东西
+    assert "`python server.py --port <端口>`" in first and "`OPENBLAS_NUM_THREADS=1`" in first
+    assert "绑在 2 个逻辑核上" in first
+    entries = [{"n": 1, "id": "halve", "hypothesis": "迭代减半 | 省一半", "verdict": "rejected",
+                "stage": "正确性", "reason": "6 条回放与基线实质分叉"},
+               {"n": 2, "id": "local-var", "hypothesis": "局部变量", "verdict": "insufficient",
+                "stage": "主负载", "reason": "测了 7 轮"}]
+    later = brief.render(_fake_ctl(entries, ["local-var"]), 3)
+    assert "6 条回放与基线实质分叉" in later and "迭代减半 / 省一半" in later
+    assert "再叠加 1 个“证据不足”的候选（local-var）" in later
+
+
+def test_leave_one_out_revert(tmp_path):
+    r = tmp_path / "engine"
+    r.mkdir()
+    (r / "a.py").write_text("x = 1\n\n\n\n\ny = 1\n", encoding="utf-8")
+    repo.git(r, "init", "-q", "-b", "main")
+    base = repo.commit_all(r, "baseline")
+    (r / "a.py").write_text("x = 2\n\n\n\n\ny = 1\n", encoding="utf-8")
+    c1 = repo.commit_all(r, "c1")
+    (r / "a.py").write_text("x = 2\n\n\n\n\ny = 2\n", encoding="utf-8")
+    c2 = repo.commit_all(r, "c2")
+    (r / "a.py").write_text("x = 2\n\n\n\n\ny = 3\n", encoding="utf-8")
+    c3 = repo.commit_all(r, "c3")
+    assert repo.commits_between(r, base, c3) == [c1, c2, c3]
+    assert repo.has_commit(r, c2) and not repo.has_commit(r, "0" * 40)
+
+    v = repo.without(r, c3, c1)             # 独立的改动可以单独回退
+    assert v and repo.git(r, "show", f"{v}:a.py").splitlines()[0] == "x = 1"
+    assert repo.without(r, c3, c2) is None  # 后面的改动改写了同一行，回退不了
+    assert repo.git(r, "rev-parse", "HEAD") == c3 and repo.git(r, "status", "--porcelain") == ""
+
+
+def test_leave_one_out_revert_of_adjacent_changes(tmp_path):
+    r = tmp_path / "engine"
+    r.mkdir()
+    (r / "a.py").write_text("def init():\n    a = 1\n\n\ndef f(x):\n    t = x.T\n    return x @ t\n", encoding="utf-8")
+    repo.git(r, "init", "-q", "-b", "main")
+    repo.commit_all(r, "baseline")
+    # 第一处改动：加一行缓存，并且用上它
+    (r / "a.py").write_text("def init():\n    a = 1\n    cache = 2\n\n\ndef f(x):\n    return x @ cache\n", encoding="utf-8")
+    c1 = repo.commit_all(r, "c1")
+    # 第二处改动紧挨着第一处加的那一行，git revert 会报冲突
+    (r / "a.py").write_text("def init():\n    a = 1\n    cache = 2\n    table = 3\n\n\ndef f(x):\n    return x @ cache\n",
+                            encoding="utf-8")
+    c2 = repo.commit_all(r, "c2")
+
+    v = repo.without(r, c2, c1)
+    assert v, "紧挨着的改动应当能靠内容定位回退掉"
+    assert repo.git(r, "log", "-1", "--format=%s", v).startswith("without"), "这个用例应当走到反向补丁那条路"
+    assert repo.git(r, "show", f"{v}:a.py") == "def init():\n    a = 1\n    table = 3\n\n\ndef f(x):\n    t = x.T\n    return x @ t"
+    v2 = repo.without(r, c2, c2)            # 最后一处改动总是可以直接回退
+    assert v2 and repo.tree_hash(r, v2) == repo.tree_hash(r, c1)
+
+
+def test_salt_changes_prompt_but_not_length():
+    a = make_prompt("W0", 256, 3, "aaaaaaaa")
+    b = make_prompt("W0", 256, 3, "bbbbbbbb")
+    assert len(a) == len(b) == 256 and a != b and a[8:] == b[8:]
+    assert len(make_prompt("W1", 8, 0, "aaaaaaaa")) == 8

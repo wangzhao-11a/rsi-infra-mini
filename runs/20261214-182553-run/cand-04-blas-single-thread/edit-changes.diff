@@ -1,0 +1,46 @@
+diff --git a/runtime/model.py b/runtime/model.py
+index a77aca7..a35a866 100644
+--- a/runtime/model.py
++++ b/runtime/model.py
+@@ -3,13 +3,41 @@
+ 模型本身没有意义，只是一段确定性的 numpy 计算，里面故意留了几处低效写法，
+ 让"分析 → 改源码 → 实测 → 选版"的闭环有真实的东西可以优化。
+ """
++import ctypes
++from pathlib import Path
++
+ import numpy as np
+ 
+ DECAY = 0.97
+ 
+ 
++def _limit_blas_threads(n=1):
++    """把 numpy 自带的 OpenBLAS 限制为 n 个线程；找不到该库或符号时保持默认。
++
++    解码时都是 192 维的小矩阵向量乘，多线程的唤醒和同步开销大于并行收益。
++    """
++    pkg = Path(np.__file__).resolve().parent
++    for libdir in (pkg.parent / "numpy.libs", pkg / ".libs", pkg / ".dylibs"):
++        for path in libdir.glob("*openblas*"):
++            try:
++                lib = ctypes.CDLL(str(path))
++            except OSError:
++                continue
++            for name in (
++                "scipy_openblas_set_num_threads64_",
++                "scipy_openblas_set_num_threads",
++                "openblas_set_num_threads64_",
++                "openblas_set_num_threads",
++            ):
++                set_threads = getattr(lib, name, None)
++                if set_threads is not None:
++                    set_threads(ctypes.c_int(n))
++                    break
++
++
+ class ToyModel:
+     def __init__(self, seed=0, d=192, layers=4, passes=4, vocab=256):
++        _limit_blas_threads(1)
+         rng = np.random.default_rng(seed)
+         self.d, self.layers, self.passes, self.vocab = d, layers, passes, vocab
+         self.emb = rng.standard_normal((vocab, d)) * 0.5
