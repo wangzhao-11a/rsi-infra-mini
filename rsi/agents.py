@@ -10,7 +10,11 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
+
+from .service import pin
 
 
 class AgentError(RuntimeError):
@@ -29,6 +33,43 @@ def parse_card(text: str) -> dict:
     return {}
 
 
+def apply_edits(workspace: Path, edits, label: str = "") -> None:
+    """按（文件, 原片段, 新片段）改文件，保留原来的换行符。原片段找不到就报错。"""
+    for rel, old, new in edits:
+        path = workspace / rel
+        raw = path.read_bytes().decode("utf-8")
+        eol = "\r\n" if "\r\n" in raw else "\n"
+        text = raw.replace("\r\n", "\n")
+        if old not in text:
+            raise AgentError(f"{label}：在 {rel} 里找不到要替换的片段")
+        path.write_bytes(text.replace(old, new, 1).replace("\n", eol).encode("utf-8"))
+
+
+def run_pinned(cmd, cpus: list[int], timeout: float, input: str | None = None, capture: bool = False,
+               **kw) -> subprocess.CompletedProcess:
+    """起 Agent 进程，并把它绑到 cpus 上（留空不绑）。
+
+    多 Agent 模式下 Agent 在想的时候设备也在测量；不另外绑核的话，Agent 进程会继承控制器的绑核，
+    和压测客户端挤在同一组核上。子进程继承这里的绑核。超时就结束整个进程，抛 TimeoutExpired。
+    """
+    pipe = subprocess.PIPE
+    if capture:
+        kw.update(text=True, encoding="utf-8", errors="replace")
+    p = subprocess.Popen(cmd, stdin=pipe if input is not None else None,
+                         stdout=pipe if capture else None, stderr=pipe if capture else None, **kw)
+    try:
+        pin(p.pid, cpus)
+    except Exception:
+        pass        # 进程已经结束，或者没有权限：不影响结果，只影响噪声
+    try:
+        out, err = p.communicate(input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.communicate()
+        raise
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
 class ScriptedAgent:
     """按预先写好的顺序提交候选，用来确定性地演示裁判的每条分支。"""
 
@@ -43,14 +84,33 @@ class ScriptedAgent:
             return None
         cand = self.plan[self.i]
         self.i += 1
-        for rel, old, new in cand["edits"]:
-            path = workspace / rel
-            raw = path.read_bytes().decode("utf-8")
-            eol = "\r\n" if "\r\n" in raw else "\n"
-            text = raw.replace("\r\n", "\n")
-            if old not in text:
-                raise AgentError(f"{cand['id']}：在 {rel} 里找不到要替换的片段")
-            path.write_bytes(text.replace(old, new, 1).replace("\n", eol).encode("utf-8"))
+        apply_edits(workspace, cand["edits"], cand["id"])
+        return {k: cand[k] for k in ("id", "hypothesis", "expected")}
+
+
+class ScriptedFleetAgent:
+    """多 Agent 演示用：每个方向一份预先写好的候选清单，几个 Agent 共用；think_s 模拟 Agent 想的时间。
+
+    同一个方向可以有几个 Agent，谁先来谁拿下一个候选。上一个候选和最佳版冲突时，上下文里带着 redo，
+    这里就把同一个候选在新的最佳版上重做一遍；原片段已经不在了，就和真的 Agent 一样报错。
+    """
+
+    def __init__(self, plans: dict[str, list[dict]], think_s: float = 0.0):
+        self.plans = {k: list(v) for k, v in plans.items()}
+        self.catalog = {c["id"]: c for v in plans.values() for c in v}
+        self.think_s, self.lock = think_s, threading.Lock()
+
+    def propose(self, workspace: Path, context: dict) -> dict | None:
+        redo = context.get("redo")
+        with self.lock:
+            if redo and redo["id"] in self.catalog:
+                cand = self.catalog[redo["id"]]
+            elif self.plans.get(context["direction"]):
+                cand = self.plans[context["direction"]].pop(0)
+            else:
+                return None
+        time.sleep(self.think_s)
+        apply_edits(workspace, cand["edits"], cand["id"])
         return {k: cand[k] for k in ("id", "hypothesis", "expected")}
 
 
@@ -63,6 +123,7 @@ class CommandAgent:
 
     def __init__(self, cmd: str, run_dir: Path, timeout: float = 1800.0):
         self.cmd, self.run_dir, self.timeout, self.n = cmd, run_dir, timeout, 0
+        self.cpus: list[int] = []
 
     def skip(self, n: int) -> None:
         self.n = n
@@ -74,7 +135,7 @@ class CommandAgent:
         ctx_path.write_text(json.dumps(context, ensure_ascii=False, indent=2), encoding="utf-8")
         env = {**os.environ, "RSI_BRIEF": context["brief"], "RSI_CONTEXT": str(ctx_path), "RSI_CARD": str(card_path)}
         try:
-            r = subprocess.run(self.cmd, shell=True, cwd=workspace, env=env, timeout=self.timeout)
+            r = run_pinned(self.cmd, self.cpus, self.timeout, shell=True, cwd=workspace, env=env)
         except subprocess.TimeoutExpired:
             raise AgentError(f"Agent 命令超过 {self.timeout:.0f} 秒没有结束") from None
         if r.returncode:
@@ -100,6 +161,7 @@ class ClaudeAgent:
         if not self.exe:
             raise AgentError("找不到 claude 命令")
         self.run_dir, self.model, self.budget_usd, self.timeout, self.n = run_dir, model, budget_usd, timeout, 0
+        self.cpus: list[int] = []
 
     def skip(self, n: int) -> None:
         self.n = n
@@ -112,8 +174,7 @@ class ClaudeAgent:
                "--model", self.model, "--output-format", "json", "--no-session-persistence",
                "--max-budget-usd", str(self.budget_usd)]
         try:
-            r = subprocess.run(cmd, input=brief, cwd=workspace, capture_output=True, text=True,
-                               encoding="utf-8", errors="replace", timeout=self.timeout)
+            r = run_pinned(cmd, self.cpus, self.timeout, input=brief, capture=True, cwd=workspace)
         except subprocess.TimeoutExpired:
             raise AgentError(f"claude 超过 {self.timeout:.0f} 秒没有结束") from None
         (self.run_dir / f"agent-{self.n:02d}-output.json").write_text(r.stdout or r.stderr or "", encoding="utf-8")

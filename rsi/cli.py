@@ -7,12 +7,15 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
-from .agents import ClaudeAgent, CommandAgent, ScriptedAgent
+from .agents import ClaudeAgent, CommandAgent, ScriptedAgent, ScriptedFleetAgent
 from .config import load
 from .controller import Controller
-from .demo_candidates import DEMO_PLAN
+from .demo_candidates import DEMO_PLAN, FLEET_PLAN
+from .fleet import Fleet
+from .h2h import run as h2h_run
+from .judgebench import JudgeBench
 
-RUN_OPTS = ("agent", "agent_model", "agent_cmd", "max_candidates", "patience")
+RUN_OPTS = ("agent", "agent_model", "agent_cmd", "max_candidates", "patience", "time_budget")
 
 
 def main() -> None:
@@ -25,11 +28,40 @@ def main() -> None:
     run.add_argument("--agent-cmd", help="用任意外部命令当 Agent，优先于 --agent")
     run.add_argument("--max-candidates", type=int, help="候选个数上限，覆盖配置里的值")
     run.add_argument("--patience", type=int, help="连续这么多个候选没有成为最佳版就停，覆盖配置里的值")
+    run.add_argument("--time-budget", type=float, help="时间预算（秒），覆盖配置里的值")
     run.add_argument("--resume", metavar="RUN_DIR", help="接着跑一次中断或停下的运行，给出它在 runs/ 下的目录")
     aa = sub.add_parser("aa", help="只做 A/A 标定，用来体检测量环境")
     aa.add_argument("--config", default="task.toml", help="任务配置，默认 task.toml")
+    fl = sub.add_parser("fleet", help="多 Agent：每个方向一个 Agent 并行地想，测量排一条队")
+    fl.add_argument("--config", default="task.toml", help="任务配置，默认 task.toml；方向在 [[directions]] 里")
+    fl.add_argument("--agent", choices=["scripted", "claude"], default="scripted",
+                    help="scripted：演示候选按方向分给各 Agent（默认，不调用模型）；claude：每个 Agent 一个 claude 命令行，花额度")
+    fl.add_argument("--agent-model", default="sonnet", help="--agent claude 用的模型，默认 sonnet")
+    fl.add_argument("--agents", type=int, help="Agent 个数，覆盖配置里的值")
+    fl.add_argument("--rotate", action="store_true",
+                    help="每个候选换下一个方向；配合 --agents 1，就是 1 个 Agent 依次拿各个方向的任务书")
+    fl.add_argument("--max-calls", type=int, default=0, help="调用 Agent 的总次数上限，默认不限")
+    fl.add_argument("--think", type=float, default=6.0, help="脚本 Agent 每个候选假装想多少秒，默认 6")
+    fl.add_argument("--max-candidates", type=int, help="候选个数上限，覆盖配置里的值")
+    fl.add_argument("--time-budget", type=float, help="时间预算（秒），覆盖配置里的值")
+    hh = sub.add_parser("h2h", help="头对头：几次运行各自的最佳版放在一起测，不调用 Agent")
+    hh.add_argument("runs", nargs="+", help="运行在 runs/ 下的目录")
+    hh.add_argument("--labels", nargs="+", help="每次运行在报告里的名字；# 前面相同的算一组，例如 单Agent#1")
+    hh.add_argument("--rounds", type=int, default=6, help="每个负载测几轮，默认 6")
+    jb = sub.add_parser("judgebench", help="裁判对照实验：单次规则和配对规则判同一批答案已知的候选")
+    jb.add_argument("--config", default="task.toml", help="任务配置，默认 task.toml；只用其中的主负载")
+    jb.add_argument("--nulls", type=int, default=12, help="无效改动的个数，默认 12")
+    jb.add_argument("--repeats", type=int, default=4, help="每档真实改进重复几次，默认 4")
+    jb.add_argument("--truth-rounds", type=int, default=10, help="测真实改进参考幅度的轮数，默认 10")
     args = ap.parse_args()
 
+    if args.cmd == "h2h":
+        runs = [Path(r).resolve() for r in args.runs]
+        root = runs[0].parent.parent
+        run_dir = root / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S-h2h")
+        run_dir.mkdir(parents=True)
+        h2h_run(root, run_dir, runs, args.labels or [r.name for r in runs], args.rounds)
+        return
     if args.cmd == "run" and args.resume:
         run_dir = Path(args.resume).resolve()
         root = run_dir.parent.parent
@@ -42,6 +74,26 @@ def main() -> None:
         run_dir.mkdir(parents=True)
         shutil.copyfile(cfg_path, run_dir / "task.toml")   # 配置跟着结果走
         opts = {}
+    if args.cmd == "fleet":
+        if args.agents:
+            cfg.agents = args.agents
+        if args.max_candidates is not None:
+            cfg.max_candidates = args.max_candidates
+        if args.time_budget is not None:
+            cfg.time_budget_s = args.time_budget
+        if args.agent == "claude":
+            agents = [ClaudeAgent(run_dir / "agents" / f"A{i + 1}", model=args.agent_model) for i in range(cfg.agents)]
+            for a in agents:
+                a.run_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            shared = ScriptedFleetAgent(FLEET_PLAN, think_s=args.think)
+            agents = [shared] * cfg.agents
+        ctl = Controller(cfg, None, root, run_dir)
+        Fleet(ctl, agents, root, rotate=args.rotate, max_calls=args.max_calls).run()
+        return
+    if args.cmd == "judgebench":
+        JudgeBench(cfg, root, run_dir, nulls=args.nulls, repeats=args.repeats, truth_rounds=args.truth_rounds).run()
+        return
     if args.cmd == "aa":
         ctl = Controller(cfg, None, root, run_dir)
         ctl.setup()
@@ -55,6 +107,8 @@ def main() -> None:
         cfg.max_candidates = opts["max_candidates"]
     if opts.get("patience") is not None:
         cfg.patience = opts["patience"]
+    if opts.get("time_budget") is not None:
+        cfg.time_budget_s = opts["time_budget"]
     if opts.get("agent_cmd"):
         agent = CommandAgent(opts["agent_cmd"], run_dir)
     elif opts.get("agent") == "claude":

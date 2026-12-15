@@ -239,3 +239,26 @@ def test_salt_changes_prompt_but_not_length():
     b = make_prompt("W0", 256, 3, "bbbbbbbb")
     assert len(a) == len(b) == 256 and a != b and a[8:] == b[8:]
     assert len(make_prompt("W1", 8, 0, "aaaaaaaa")) == 8
+
+
+def test_holdout_workload_stays_out_of_the_brief():
+    ctl = _fake_ctl([], [])
+    ctl.cfg = Config(service_cmd=["x"], allowed_paths=["runtime/"], workloads=[
+        {"name": "W0", "role": "primary", "prompt_len": 256, "max_tokens": 16},
+        {"name": "W1", "prompt_len": 8, "max_tokens": 48},
+        {"name": "W9", "desc": "留出", "role": "holdout", "prompt_len": 96, "max_tokens": 24, "concurrency": 2}])
+    assert [w.name for w in ctl.cfg.visible] == ["W0", "W1"] and [w.name for w in ctl.cfg.guards] == ["W1"]
+    text = brief.render(ctl, 1)
+    assert "W9" not in text and "并发" not in text and "一次只发一个请求" in text
+
+
+def test_single_rule_ratchets_on_lucky_runs():
+    from rsi.judgebench import single_rule
+    # 真值全是 100：第二个是运气好的一次，被采纳后成了新的最好成绩，之后正常的测量都过不了
+    acc, best = single_rule(100.0, [101.0, 97.0, 99.0, 98.0], 0.0035)
+    assert acc == [False, True, False, False] and best == 97.0
+    # 不累积时，每个都和同一个最好成绩比
+    acc, best = single_rule(100.0, [99.0, 98.0], 0.0035, ratchet=False)
+    assert acc == [True, True] and best == 100.0
+    # 门槛提高之后，小幅波动不再被采纳
+    assert single_rule(100.0, [99.0, 98.0], 0.05)[0] == [False, False]

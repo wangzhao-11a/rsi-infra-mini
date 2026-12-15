@@ -84,3 +84,12 @@ DEMO_PLAN = [
         ],
     },
 ]
+
+# 多 Agent 演示：同样的候选按方向分给三个 Agent。预填充方向一开始就交 load-time-table，
+# 它和单层计算方向的 cache-transpose 都在 __init__ 的同一处加一行，谁后成为最佳版，另一个就会合并冲突、退回重做。
+_BY_ID = {c["id"]: c for c in DEMO_PLAN}
+FLEET_PLAN = {
+    "单层计算": [_BY_ID["cache-transpose"], _BY_ID["weight-checksum"]],
+    "预填充": [_BY_ID["load-time-table"]],
+    "解码": [_BY_ID["refactor-step"], _BY_ID["halve-passes"], _BY_ID["cap-max-tokens"]],
+}

@@ -11,11 +11,20 @@ from pydantic import BaseModel, Field, model_validator
 class Workload(BaseModel):
     name: str
     desc: str = ""
-    role: Literal["primary", "guard"] = "guard"
+    # primary：优化目标；guard：更新最佳版前必须不退化；
+    # holdout：留出负载，任务书和判定都看不到，只在交付时测一次，用来检验优化是否只对见过的负载有效
+    role: Literal["primary", "guard", "holdout"] = "guard"
     prompt_len: int = Field(gt=0)
     max_tokens: int = Field(gt=1)
     requests: int = Field(default=8, gt=0)
     concurrency: int = Field(default=1, gt=0)
+
+
+class Direction(BaseModel):
+    """多 Agent 模式的一个优化方向。"""
+    name: str
+    focus: str = ""                 # 写进任务书：这个方向管什么
+    allowed_paths: list[str] = []   # 这个方向可以改的路径前缀；留空用全局的 allowed_paths
 
 
 class Config(BaseModel):
@@ -25,6 +34,7 @@ class Config(BaseModel):
     service_env: dict[str, str] = {}  # 追加给服务进程的环境变量，例如限制 BLAS 线程数
     service_cpus: list[int] = []    # 服务进程绑定的逻辑核；留空不绑
     client_cpus: list[int] = []     # 控制器和压测客户端绑定的逻辑核；留空不绑
+    agent_cpus: list[int] = []      # 多 Agent 模式下 Agent 进程绑定的逻辑核；留空用前两组以外的所有核
     allowed_paths: list[str]        # Agent 可以修改的路径前缀
     workloads: list[Workload]
     targets: list[str] = ["e2e"]    # 目标指标；ttft / tpot / e2e
@@ -40,6 +50,11 @@ class Config(BaseModel):
     max_candidates: int = 0         # 候选个数上限；0 表示不限
     patience: int = 0               # 连续这么多个候选没有成为最佳版就停；0 表示不限
     ablation: bool = True           # 闭环结束后做留一消融
+    # 多 Agent 模式（python -m rsi fleet）
+    directions: list[Direction] = []
+    agents: int = Field(default=3, gt=0)   # 同时干活的 Agent 个数
+    direction_patience: int = 3     # 一个方向连续这么多个候选没有成为最佳版就关闭；0 表示不关
+    aging_s: float = 300.0          # 快筛过的候选排队超过这么久，不再按潜力排，先做完整比较
     replay_prompts: int = 6
     replay_tokens: int = 24
     tie_eps: float = 1e-6           # 分叉处前两名 logprob 之差小于它，算并列翻转
@@ -51,6 +66,17 @@ class Config(BaseModel):
             raise ValueError("必须有且只有一个 role = \"primary\" 的负载")
         return self
 
+    @model_validator(mode="after")
+    def _directions_in_scope(self):
+        names = [d.name for d in self.directions]
+        if len(set(names)) != len(names):
+            raise ValueError("方向的名字不能重复")
+        for d in self.directions:
+            bad = [p for p in d.allowed_paths if not any(p.startswith(a) for a in self.allowed_paths)]
+            if bad:
+                raise ValueError(f"方向「{d.name}」的可改路径超出了全局范围：{bad}")
+        return self
+
     @property
     def primary(self) -> Workload:
         return next(w for w in self.workloads if w.role == "primary")
@@ -58,6 +84,11 @@ class Config(BaseModel):
     @property
     def guards(self) -> list[Workload]:
         return [w for w in self.workloads if w.role == "guard"]
+
+    @property
+    def visible(self) -> list[Workload]:
+        """闭环里能看到的负载：写进任务书、参与判定。留出负载不在其中。"""
+        return [w for w in self.workloads if w.role != "holdout"]
 
 
 def load(path: str | Path) -> Config:

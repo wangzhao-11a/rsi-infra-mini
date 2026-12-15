@@ -1,4 +1,7 @@
-"""git 辅助：工作区、候选提交、源码指纹、测量用 worktree、路径白名单。"""
+"""git 辅助：工作区、候选提交、源码指纹、测量用 worktree、路径白名单。
+
+多 Agent 模式下几个线程会同时调 git（各自的 worktree 共用一个对象库），所有 git 命令经过同一把锁串行执行。
+"""
 from __future__ import annotations
 
 import os
@@ -6,12 +9,20 @@ import re
 import shutil
 import stat
 import subprocess
+import threading
 from pathlib import Path
+
+_LOCK = threading.RLock()
+
+
+def _run(cmd: list[str], cwd: Path, **kw) -> subprocess.CompletedProcess:
+    with _LOCK:
+        return subprocess.run(cmd, cwd=cwd, **kw)
 
 
 def git(cwd: Path, *args: str, check: bool = True) -> str:
     cmd = ["git", "-c", "core.autocrlf=false", "-c", "user.name=rsi", "-c", "user.email=rsi@local", *args]
-    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8")
+    r = _run(cmd, cwd, capture_output=True, text=True, encoding="utf-8")
     if check and r.returncode:
         raise RuntimeError(f"git {' '.join(args)} 失败：{r.stderr.strip()}")
     return r.stdout.strip()
@@ -31,6 +42,7 @@ def init_workspace(template: Path, repo: Path) -> str:
     shutil.copytree(template, repo, ignore=shutil.ignore_patterns("__pycache__"))
     git(repo, "init", "-q", "-b", "main")
     git(repo, "add", "-A")
+    git(repo, "config", "gc.auto", "0")   # 几个 worktree 同时提交时不让 git 自己去整理对象库
     git(repo, "commit", "-q", "-m", "baseline")
     return git(repo, "rev-parse", "HEAD")
 
@@ -44,7 +56,7 @@ def checkout(repo: Path, commit: str) -> None:
 def commit_all(repo: Path, message: str) -> str | None:
     """提交工作区的全部改动。没有改动时返回 None。"""
     git(repo, "add", "-A")
-    if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=repo).returncode == 0:
+    if _run(["git", "diff", "--cached", "--quiet"], repo).returncode == 0:
         return None
     git(repo, "commit", "-q", "-m", message)
     return git(repo, "rev-parse", "HEAD")
@@ -65,8 +77,8 @@ def diff_text(repo: Path, a: str, b: str) -> str:
 
 
 def has_commit(repo: Path, commit: str) -> bool:
-    return (repo / ".git").exists() and subprocess.run(
-        ["git", "cat-file", "-e", f"{commit}^{{commit}}"], cwd=repo, capture_output=True).returncode == 0
+    return (repo / ".git").exists() and _run(
+        ["git", "cat-file", "-e", f"{commit}^{{commit}}"], repo, capture_output=True).returncode == 0
 
 
 def commits_between(repo: Path, a: str, b: str) -> list[str]:
@@ -92,11 +104,11 @@ def without(repo: Path, best: str, commit: str) -> str | None:
         git(repo, "revert", "--abort", check=False)
         checkout(repo, best)
     base = ["git", "-c", "core.autocrlf=false"]
-    patch = subprocess.run([*base, "diff", "-U0", f"{commit}^", commit], cwd=repo, capture_output=True).stdout
+    patch = _run([*base, "diff", "-U0", f"{commit}^", commit], repo, capture_output=True).stdout
     added = [int(m.group(1)) if m.group(1) is not None else 1 for m in _HUNK.finditer(patch)]
     if not added or 0 in added:
         return None     # 有纯删除的片段：反向应用时没有可以定位的内容，宁可不做
-    r = subprocess.run([*base, "apply", "-R", "--unidiff-zero", "-"], cwd=repo, input=patch, capture_output=True)
+    r = _run([*base, "apply", "-R", "--unidiff-zero", "-"], repo, input=patch, capture_output=True)
     if r.returncode:
         checkout(repo, best)
         return None
@@ -110,6 +122,42 @@ def worktree(repo: Path, root: Path, commit: str) -> Path:
         root.mkdir(parents=True, exist_ok=True)
         git(repo, "worktree", "add", "-q", "--detach", str(path), commit)
     return path
+
+
+def apply_patch(repo: Path, text: str) -> None:
+    """把 diff_text 存下来的补丁打回工作区。存盘时换行可能变成了 CRLF、末尾的换行也被去掉了，先还原。"""
+    patch = text.replace("\r\n", "\n").rstrip("\n") + "\n"
+    r = _run(["git", "-c", "core.autocrlf=false", "apply", "-"], repo, input=patch.encode("utf-8"), capture_output=True)
+    if r.returncode:
+        raise RuntimeError(f"git apply 失败：{r.stderr.decode('utf-8', 'replace').strip()}")
+
+
+def add_worktree(repo: Path, path: Path, commit: str) -> Path:
+    """给一个 Agent 开自己的工作区。几个工作区共用一个对象库，谁提交的别人都能看到。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    git(repo, "worktree", "add", "-q", "--detach", str(path), commit)
+    return path
+
+
+def rebase(repo: Path, base: str, tip: str, onto: str) -> tuple[str | None, str]:
+    """把 base..tip 这一串提交依次挑拣到 onto 之上，在 repo 这个工作区里做。
+
+    返回（新末端, 状态）。状态是 ok；conflict，和 onto 冲突，新末端为 None；
+    empty，改动已经全部包含在 onto 里，新末端为 None。
+    """
+    if base == onto:
+        return tip, "ok"
+    checkout(repo, onto)
+    try:
+        git(repo, "cherry-pick", "--empty=drop", f"{base}..{tip}")
+    except RuntimeError:
+        git(repo, "cherry-pick", "--abort", check=False)
+        checkout(repo, onto)
+        return None, "conflict"
+    head = git(repo, "rev-parse", "HEAD")
+    if tree_hash(repo, head) == tree_hash(repo, onto):
+        return None, "empty"
+    return head, "ok"
 
 
 def out_of_scope(paths: list[str], allowed: list[str]) -> list[str]:

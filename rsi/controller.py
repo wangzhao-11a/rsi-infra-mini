@@ -56,6 +56,8 @@ class Controller:
         self.deterministic = True
         self.n = self.stale = 0
         self.stop_reason = ""
+        self.fleet: dict | None = None            # 多 Agent 模式的汇总，report 用
+        self.loop_s = 0.0                         # 闭环本身的墙钟时间，不含标定、消融和交付比较
 
     def log(self, msg: str) -> None:
         print(f"[{perf_counter() - self.t0:6.1f}s] {msg}", flush=True)
@@ -154,7 +156,20 @@ class Controller:
 
     # ---------- 验收一个候选 ----------
 
-    def evaluate(self, n: int, card: dict, parent: str, commit: str) -> dict:
+    def compare_adaptive(self, a: str, b: str, wl, tag: str):
+        """交错配对比较，证据不足就每次加测两轮，直到有结论或到上限。容差随轮数收窄。"""
+        cfg = self.cfg
+        rounds = self.bench.compare(a, b, wl, cfg.rounds, tag)
+        while True:
+            cis, tol = cis_from_rounds(rounds), self.tol(wl.name, len(rounds))
+            verdict = judge(cis, tol, cfg.targets)
+            if verdict != "insufficient" or len(rounds) >= cfg.max_rounds:
+                return rounds, cis, tol, verdict
+            more = min(2, cfg.max_rounds - len(rounds))
+            rounds += self.bench.compare(a, b, wl, more, tag, start=len(rounds))
+
+    def screen(self, n: int, card: dict, parent: str, commit: str, allowed: list[str] | None = None) -> dict:
+        """范围校验、正确性回放、快筛。被淘汰时带着 verdict 返回；通过时没有 verdict，接着做 confirm。"""
         cfg, wl = self.cfg, self.cfg.primary
         tag = f"c{n:02d}"
         cdir = self.run_dir / f"cand-{n:02d}-{card['id']}"
@@ -170,7 +185,7 @@ class Controller:
             return e
 
         # 1. 范围校验：不看 Agent 怎么说，只看差异落在哪些路径上
-        bad = repo.out_of_scope(changed, cfg.allowed_paths)
+        bad = repo.out_of_scope(changed, allowed or cfg.allowed_paths)
         if bad:
             return done("rejected", "范围校验", f"改动越界：{'、'.join(bad)}")
         try:
@@ -184,20 +199,28 @@ class Controller:
                 if not res["ok"]:
                     return done("rejected", "正确性", f"logprob 漂移 {res['max_drift']:.1e} 超限")
                 screen = self.bench.run_on(svc, wl, commit, f"{tag}-screen")
-            limit = self.best_metrics[wl.name]["e2e"] * (1 + cfg.screen_factor * self.tol(wl.name, cfg.rounds)["e2e"])
-            e["screen"] = {"e2e": screen["e2e"], "limit": limit}
-            if screen["e2e"] > limit:
-                return done("regress", "快筛", f"端到端 {ms(screen['e2e'])} ms，超过快筛上限 {ms(limit)} ms")
+        except ServiceError as ex:
+            return done("rejected", "服务启动", str(ex))
+        except InvalidMeasurement as ex:
+            return done("rejected", "响应校验", str(ex))
+        limit = self.best_metrics[wl.name]["e2e"] * (1 + cfg.screen_factor * self.tol(wl.name, cfg.rounds)["e2e"])
+        e["screen"] = {"e2e": screen["e2e"], "limit": limit}
+        if screen["e2e"] > limit:
+            return done("regress", "快筛", f"端到端 {ms(screen['e2e'])} ms，超过快筛上限 {ms(limit)} ms")
+        return e
 
+    def confirm(self, e: dict, commit: str) -> dict:
+        """快筛通过之后：主负载上与最佳版完整比较，再过守卫负载。"""
+        cfg, wl = self.cfg, self.cfg.primary
+        tag = f"c{e['n']:02d}"
+
+        def done(verdict: str, stage: str, reason: str) -> dict:
+            e.update(verdict=verdict, stage=stage, reason=reason)
+            return e
+
+        try:
             # 3. 主负载上与最佳版完整比较；证据不足就加测到上限，容差随轮数收窄
-            rounds = self.bench.compare(self.best, commit, wl, cfg.rounds, tag)
-            while True:
-                cis, tol = cis_from_rounds(rounds), self.tol(wl.name, len(rounds))
-                verdict = judge(cis, tol, cfg.targets)
-                if verdict != "insufficient" or len(rounds) >= cfg.max_rounds:
-                    break
-                more = min(2, cfg.max_rounds - len(rounds))
-                rounds += self.bench.compare(self.best, commit, wl, more, tag, start=len(rounds))
+            rounds, cis, tol, verdict = self.compare_adaptive(self.best, commit, wl, tag)
             e["primary"] = {m: c.as_dict() for m, c in cis.items()}
             e["rounds"], e["tol"] = len(rounds), tol
             if verdict == "regress":
@@ -227,6 +250,10 @@ class Controller:
         except InvalidMeasurement as ex:
             return done("rejected", "响应校验", str(ex))
 
+    def evaluate(self, n: int, card: dict, parent: str, commit: str) -> dict:
+        e = self.screen(n, card, parent, commit)
+        return e if "verdict" in e else self.confirm(e, commit)
+
     # ---------- 闭环 ----------
 
     def _record(self, e: dict) -> None:
@@ -238,7 +265,8 @@ class Controller:
             (self.run_dir / e["dir"] / "result.json").write_text(
                 json.dumps(e, ensure_ascii=False, indent=2), encoding="utf-8")
         self.save_state()
-        self.log(f"候选 {e['n']} {e['id']}：{NAMES[e['verdict']]}（{e['stage']}）{e['reason']}")
+        who = f"[{e['direction']}·{e['slot']}] " if "slot" in e else ""
+        self.log(f"{who}候选 {e['n']} {e['id']}：{NAMES[e['verdict']]}（{e['stage']}）{e['reason']}")
 
     def _stop(self) -> str:
         cfg = self.cfg
@@ -252,6 +280,7 @@ class Controller:
 
     def loop(self) -> None:
         cfg, fails = self.cfg, 0
+        t_loop = perf_counter()
         while not (why := self._stop()):
             repo.checkout(self.repo, self.edit_start)
             n = self.n + 1
@@ -312,6 +341,7 @@ class Controller:
                 self.stacked = []
             self._record(e)
         self.stop_reason = why
+        self.loop_s += perf_counter() - t_loop
         self.log(f"{why}，闭环结束")
 
     def ablate(self) -> None:
@@ -348,10 +378,12 @@ class Controller:
     def finalize(self) -> Path:
         """基线与最佳版在所有负载上重新比较一次，作为交付数字。"""
         if self.best != self.baseline:
-            for wl in self.cfg.workloads:
+            for wl in self.cfg.workloads:   # 包括留出负载：闭环里没人看到过它，这里第一次测
                 rounds = self.bench.compare(self.baseline, self.best, wl, self.cfg.rounds, f"final-{wl.name}")
+                cis = cis_from_rounds(rounds)
                 self.final[wl.name] = {
-                    "cis": cis_from_rounds(rounds),
+                    "cis": cis,
+                    "verdict": judge(cis, self.tol(wl.name, len(rounds)), self.cfg.targets),
                     "before": {k: mean(r["a"][k] for r in rounds) for k in (*METRICS, "tps")},
                     "after": {k: mean(r["b"][k] for r in rounds) for k in (*METRICS, "tps")},
                 }
@@ -360,8 +392,24 @@ class Controller:
         repo.checkout(self.repo, self.best)
         self.total = perf_counter() - self.t0
         path = report.write(self)
+        self.write_summary()
         self.log(f"最佳版 {self.best[:12]} 已检出到工作区；报告 {path}")
         return path
+
+    def write_summary(self) -> None:
+        """机器可读的结果摘要，给不同运行之间的对比用。"""
+        costs = [c["cost_usd"] for c in self.agent_calls if c.get("cost_usd")]
+        out = {
+            "best": self.best, "baseline": self.baseline, "stop_reason": self.stop_reason,
+            "total_s": self.total, "loop_s": self.loop_s,
+            "candidates": len(self.entries), "accepted": sum(e["verdict"] == "improve" for e in self.entries),
+            "verdicts": {v: sum(e["verdict"] == v for e in self.entries) for v in NAMES},
+            "agent_calls": len(self.agent_calls), "cost_usd": sum(costs) if costs else None,
+            "final": {w: {"verdict": f["verdict"], **{m: f["cis"][m].as_dict() for m in METRICS}}
+                      for w, f in self.final.items()},
+            "fleet": self.fleet,
+        }
+        (self.run_dir / "summary.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
 
     def run(self, resume: bool = False) -> Path:
         if resume:

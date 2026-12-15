@@ -18,6 +18,9 @@ aa_guard_comparisons = 4           # 守卫负载 A/A 标定的比较次数
 tolerance_floor = 0.01
 time_budget_s = 1800
 
+agents = 3                         # 多 Agent 模式同时干活的 Agent 个数
+direction_patience = 3             # 一个方向连续这么多个候选没有成为最佳版就关闭
+
 [service_env]
 OPENBLAS_NUM_THREADS = "1"
 OMP_NUM_THREADS = "1"
@@ -44,3 +47,27 @@ desc = "长进短出"
 prompt_len = 512
 max_tokens = 4
 requests = 6
+
+# 留出负载：任务书和判定都看不到，只在交付时测一次，检验优化是否只对见过的负载有效
+[[workloads]]
+name = "W3"
+desc = "中等长度、两路并发"
+role = "holdout"
+prompt_len = 96
+max_tokens = 24
+requests = 6
+concurrency = 2
+
+# 多 Agent 模式（python -m rsi fleet）的分工。每个开着的方向至少一个 Agent，多出来的 Agent 给
+# 每 Agent 小时提速最多的方向。玩具引擎只有一个源文件，几个方向的可改路径相同，靠任务书分工。
+[[directions]]
+name = "单层计算"
+focus = "_layer 和 _stack：权重的布局、转置和拷贝"
+
+[[directions]]
+name = "预填充"
+focus = "prefill：逐词元的循环，以及能不能提前算好"
+
+[[directions]]
+name = "解码"
+focus = "step：每步的迭代次数、状态更新和采样"
