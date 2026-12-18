@@ -88,3 +88,27 @@ SIGTERM 不会走清理，停完再按名字删服务容器：`docker rm -f rsi-
 - 时间账：服务启动 5409 s（48%）、Agent 3652 s（32%）、压测 1997 s（18%）、其他 188 s。
   4 小时预算扣掉约 80 分钟标定，只能完整测 2–3 个候选。下一个瓶颈是候选质量和验证成本，
   不是判定规则；需要先给 Agent 热点信息（或热重载验证）再继续跑。
+
+## 2026-12-18 基线热点剖析
+
+用 `prof/prof-serve.sh` 带 `--profiler-config.profiler=torch` 起基线版本，`prof/profile_client.py`
+按 W0/W1/W2 各抓一段 trace，`prof/analyze_profile.py` 汇总 GPU kernel 时间（原始 trace 单文件 0.2–1.4 GB，
+只保留汇总和脚本；trace 留在 e692 的 `~/rsi-dgx/profile/out`）。占比是 GPU kernel 时间份额：
+
+| 热点 | W0 | W1 | W2 | 代码 |
+|---|---|---|---|---|
+| 未量化 bf16 线性层 → cuBLASLt（gemvx / cutlass_80_wmma / cutlass_80_tensorop / nvjet_sm121） | 59.5% | 42.3% | 50.0% | `F.linear` 回落；`skinny_gemm_plans.py`、`low_latency_gemm.py` 可改 |
+| MoE 路由专家 FP8 grouped GEMM（DeepGEMM） | 17.2% | 22.2% | 30.7% | 编译内核；`deep_gemm_moe.py` / `deep_gemm_utils.py` 调 |
+| HyperConnection（`hc_down_silu_fma`、`_hc_combine_norm`、`_hc_gate_mix`） | 9.0% | 11.9% | 4.7% | CuteDSL / Triton，可改 |
+| 已走 `CuteSkinnyGemm` 的 out_proj/o_proj | 8.2% | 3.9% | 6.2% | `skinny_gemm.py`，可改 |
+| MoE Triton 小算子（silu_mul_quant、ep_scatter/gather、quant、topk） | 3.3% | 7.4% | 4.1% | `fused_moe/`、`fp8_utils.py`，可改 |
+| QSA Triton（splitk / merge / prepare / indexer） | 0.8% | 7.0% | 0.8% | `models/qwen4_exp/nvidia/ops/qsa*.py`，可改 |
+| GDN（Triton decode / FlashInfer C++ prefill/conv） | 1.4% | 3.5% | 2.9% | `qwen_gdn_linear_attn.py` + 编译内核 |
+
+关键发现：模型 hidden_size 是 2048，`QWEN4_EXP_SM121_GEMM_PLANS` 里的 17 个形状键与本模型权重匹配 0 个
+（那些键对应 hidden=2560 的配置）；通用 `SM121_SKINNY_GEMM_PLANS` 只有 `(2048,4096)` 命中
+（40 层 out_proj/o_proj + MTP），其余未量化 bf16 线性层全部回退到 cuBLASLt。Run 4 候选 1 改的 QSA
+调参表只影响 0.8%/7.0%/0.8% 的 Triton QSA，这解释了它为什么测不出差异。
+
+`task.toml` 的 `service_desc` 已补上上述热点与形状表，下一轮 Agent 可以直接看到热点所在。
+注意：torch profiler 下 kernel 总时间略高于实测 wall（W0 29.1 s vs 26.3 s），占比用于定位，不当性能结论。
