@@ -107,8 +107,11 @@ SIGTERM 不会走清理，停完再按名字删服务容器：`docker rm -f rsi-
 
 关键发现：模型 hidden_size 是 2048，`QWEN4_EXP_SM121_GEMM_PLANS` 里的 17 个形状键与本模型权重匹配 0 个
 （那些键对应 hidden=2560 的配置）；通用 `SM121_SKINNY_GEMM_PLANS` 只有 `(2048,4096)` 命中
-（40 层 out_proj/o_proj + MTP），其余未量化 bf16 线性层全部回退到 cuBLASLt。Run 4 候选 1 改的 QSA
-调参表只影响 0.8%/7.0%/0.8% 的 Triton QSA，这解释了它为什么测不出差异。
+（40 层 out_proj/o_proj + MTP），其余约 311 次/词元的 bf16 线性 GEMM 全部回退到 cuBLASLt。
+运行时合并后的形状是：GDN in_proj_qkvz (12288,2048)、in_proj_ba (64,2048)、QSA qkv_proj (9856,2048)、
+out_proj/o_proj (2048,4096)、HC up (8192,256)、router (256,2048)、shared gate_up (1024,2048)、
+shared down (2048,512)、shared gate (1,2048)、lm_head (248320,2048)；按 checkpoint 拆开的形状配 plan 不会生效。
+Run 4 候选 1 改的 QSA 调参表只影响 0.8%/7.0%/0.8% 的 Triton QSA，这解释了它为什么测不出差异。
 
 `task.toml` 的 `service_desc` 已补上上述热点与形状表，下一轮 Agent 可以直接看到热点所在。
 注意：torch profiler 下 kernel 总时间略高于实测 wall（W0 29.1 s vs 26.3 s），占比用于定位，不当性能结论。
