@@ -41,6 +41,11 @@ def init_workspace(template: Path, repo: Path) -> str:
     """把引擎模板复制成一个新的 git 仓库，返回基线提交。"""
     shutil.copytree(template, repo, ignore=shutil.ignore_patterns("__pycache__"))
     git(repo, "init", "-q", "-b", "main")
+    # Agent 跑 Python 时留下的字节码不算改动（2026-12-16 真实运行里有两个候选把 .pyc 提交了进去）。
+    # 写在 info/exclude 里，不进源码树，各个 worktree 共用
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    with (repo / ".git" / "info" / "exclude").open("a", encoding="utf-8") as f:
+        f.write("__pycache__/\n*.pyc\n")
     git(repo, "add", "-A")
     git(repo, "config", "gc.auto", "0")   # 几个 worktree 同时提交时不让 git 自己去整理对象库
     git(repo, "commit", "-q", "-m", "baseline")

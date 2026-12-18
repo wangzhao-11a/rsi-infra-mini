@@ -262,3 +262,222 @@ def test_single_rule_ratchets_on_lucky_runs():
     assert acc == [True, True] and best == 100.0
     # 门槛提高之后，小幅波动不再被采纳
     assert single_rule(100.0, [99.0, 98.0], 0.05)[0] == [False, False]
+
+
+def test_default_limits_reject_single_precision_but_not_reordering():
+    # 2026-12-15 的实测：改运算顺序的漂移最大 3.6e-15，Agent 把解码改成 float32 后是 3.1e-7
+    cfg = Config(service_cmd=["x"], allowed_paths=["runtime/"], workloads=[
+        {"name": "W0", "role": "primary", "prompt_len": 8, "max_tokens": 4}])
+    ref = [_seq([5, 6], [1.0, 1.0])]
+    def drifted(d):
+        return [{"tokens": [5, 6], "tops": [[[5, -1.0 + d], [0, -2.0]], [[6, -1.0], [0, -2.0]]]}]
+    assert check(ref, drifted(3.6e-15), cfg.tie_eps, cfg.drift_tol)["ok"]
+    assert not check(ref, drifted(3.1e-7), cfg.tie_eps, cfg.drift_tol)["ok"]
+
+
+def test_brief_forbids_lowering_precision():
+    text = brief.render(_fake_ctl([], []), 1)
+    assert "不得降低数值精度" in text and "1e-09" in text
+
+
+def test_judgebench_corrects_for_drift(tmp_path):
+    """机器中途整体变慢 25%：按同期基线校正后，无效改动的比值都在 1 附近，漂移照实报出来。"""
+    from rsi.judgebench import GAINS, THRESHOLDS, JudgeBench, drift_of
+    jb = JudgeBench.__new__(JudgeBench)
+    jb.nulls, jb.repeats, jb.run_dir = 4, 1, tmp_path
+    jb.wl = SimpleNamespace(name="W0")
+    jb.ctl = SimpleNamespace(noise={"W0": {"rms": {"e2e": 0.04}}})
+    jb.cost = {"single": {"groups": 0, "seconds": 0.0}, "paired": {"groups": 0, "seconds": 0.0}}
+    jb.retries = 0
+    slow = [1.0, 1.0, 1.25, 1.25]
+    rows = [{"base_e2e": 0.05 * f, "single_e2e": 0.05 * f * r, "paired_verdict": "insufficient", "paired_ratio": 1.0}
+            for f, r in zip(slow, [1.0, 0.99, 1.01, 0.98])]
+    jb.bases = [r["base_e2e"] for r in rows]
+    jb.out = {"settings": {"nulls": 4, "repeats": 1, "truth_rounds": 2, "single_requests": 24,
+                           "paired_group_requests": 8, "rounds": 3, "max_rounds": 7},
+              "truth": {k: {"ratio": 0.95, "lo": 0.9, "hi": 1.0, "n": 2} for k in GAINS},
+              "null": {"rows": rows},
+              "gain": [{"k": k, "rep": 0, "base_e2e": 0.05, "single_e2e": 0.047, "paired_verdict": "improve",
+                        "paired_ratio": 0.94} for k in GAINS]}
+    s = jb.summarize()
+    assert abs(drift_of(jb.bases) - 0.25) < 1e-9 and s["drift"] > 0.2
+    d = s["null"][f"single@{THRESHOLDS[0]}"]
+    assert d["each"] == 2 and d["accepted"] == 2 and abs(d["phantom"] - (1 / 0.98 - 1)) < 1e-9
+    text = jb.report(s).read_text(encoding="utf-8")
+    assert "整体漂移了 +25.0%" in text and "| 2 / 4 | 2 / 4 |" in text
+
+
+def test_judgebench_retries_when_the_service_does_not_start(tmp_path):
+    from rsi.judgebench import RETRIES, JudgeBench
+    from rsi.service import ServiceError
+    jb = JudgeBench.__new__(JudgeBench)
+    jb.retries, logs = 0, []
+    jb.ctl = SimpleNamespace(log=logs.append)
+    tags = []
+
+    def flaky(suffix):
+        tags.append(suffix)
+        if len(tags) == 1:
+            raise ServiceError("服务就绪超时")
+        return 42
+
+    assert jb._retry(flaky, "null-3") == 42 and tags == ["", "-retry1"] and jb.retries == 1 and len(logs) == 1
+
+    def dead(suffix):
+        raise ServiceError("服务就绪超时")
+
+    with pytest.raises(ServiceError):
+        jb._retry(dead, "null-4")
+    assert jb.retries == 1 + RETRIES
+
+
+def test_openai_stream_chunks_are_parsed_like_vllm_sends_them():
+    from rsi.loadgen import _body, consume, make_prompt
+    api = {"model": "qwen4"}
+    b = _body(api, "hi", 8, keep_tokens=True)
+    assert b["ignore_eos"] and b["temperature"] == 0 and b["return_tokens_as_token_ids"] and b["logprobs"] == 2
+    assert "logprobs" not in _body(api, "hi", 8, keep_tokens=False)
+    tokens, tops = [], []
+    chunk = {"choices": [{"index": 0, "text": " the", "logprobs": {
+        "tokens": ["token_id:279"], "token_logprobs": [-0.1],
+        "top_logprobs": [{"token_id:279": -0.1, "token_id:264": -2.5}]}}]}
+    assert consume(api, chunk, tokens, tops) == 1
+    assert tokens == [279] and tops == [[[279, -0.1], [264, -2.5]]]
+    # 压测时不要 logprobs：只知道来了内容，词元数最后看 usage
+    assert consume(api, {"choices": [{"index": 0, "text": " of"}]}, [], []) == 1
+    assert consume(api, {"choices": [{"index": 0, "text": ""}]}, [], []) == 0
+    p = make_prompt("W0", 50, 3, "abcdefgh", words=True)
+    assert p.startswith("abcdefgh ") and len(p.split()) == 51
+    assert make_prompt("W0", 50, 3, "zzzzzzzz", words=True).split()[1:] == p.split()[1:]
+
+
+def test_shared_starts_measure_every_workload_once_per_round_and_side():
+    from rsi.config import Config
+    from rsi.measure import Bench
+    cfg = Config(service_cmd=["x"], allowed_paths=["a"], share_starts=True, workloads=[
+        {"name": "W0", "role": "primary", "prompt_len": 8, "max_tokens": 4},
+        {"name": "W1", "role": "guard", "prompt_len": 8, "max_tokens": 4},
+        {"name": "W3", "role": "holdout", "prompt_len": 8, "max_tokens": 4}])
+    b = Bench.__new__(Bench)
+    b.cfg, b._shared, starts = cfg, {}, []
+
+    def group_all(commit, tag, holdout):
+        starts.append((commit, tag, holdout))
+        names = [w.name for w in cfg.workloads if holdout or w.role != "holdout"]
+        return {n: {"e2e": len(starts), "who": commit} for n in names}
+
+    b.group_all = group_all
+    w0, w1, w3 = cfg.workloads
+    r0 = b.compare("A", "B", w0, 3, "c01")
+    r1 = b.compare("A", "B", w1, 3, "c01-W1", key="c01")
+    assert len(starts) == 6 and [r["a"]["e2e"] for r in r0] == [r["a"]["e2e"] for r in r1]
+    assert all(r["a"]["who"] == "A" and r["b"]["who"] == "B" for r in r0)
+    assert [t for _, t, _ in starts[:2]] == ["c01-r0a", "c01-r0b"] and starts[2][1] == "c01-r1b"   # 奇数轮先 B
+    assert not any(h for _, _, h in starts)                 # 闭环里的比较不测留出负载
+    b.compare("A", "B", w0, 2, "c01", start=3)               # 加测的轮次接着起新的服务
+    assert len(starts) == 10
+    b.compare("A", "A", w0, 1, "aa-W0-0", key="aa-0")
+    b.compare("A", "A", w3, 1, "aa-W3-0", key="aa-0")        # 标定时留出负载和其他负载同一次启动测
+    assert len(starts) == 12 and starts[-1][2]
+
+
+def test_group_with_a_memory_stall_is_voided_and_remeasured_with_new_prompts(tmp_path, monkeypatch):
+    from rsi import measure
+    from rsi.measure import Bench
+    cfg = Config(service_cmd=["x"], allowed_paths=["a"], mem_stall_max_ms=100, mem_stall_retries=2,
+                 workloads=[{"name": "W0", "role": "primary", "prompt_len": 8, "max_tokens": 4, "requests": 2}])
+    b = Bench(cfg, tmp_path, tmp_path / "wt", tmp_path / "run", {"压测": 0.0})
+    stalls = iter([0, 500_000, 500_000, 520_000, 520_000, 600_000])   # 三次各卡 500、20、80 ms
+    monkeypatch.setattr(measure, "mem_stall_us", lambda: next(stalls))
+    seen, e2e = [], iter([9.0, 1.0, 1.0])
+
+    def fake(port, prompts, max_tokens, conc, warm, api=None, timeout=None):
+        seen.append(prompts[0])
+        v = next(e2e)
+        return [{"ttft": 0.1, "tpot": 0.01, "e2e": v, "n_out": 4, "usage_out": 4} for _ in prompts], 1.0
+
+    monkeypatch.setattr(measure, "run_requests", fake)
+    out = b.run_on(SimpleNamespace(port=1), cfg.workloads[0], "abc", "t")
+    assert out["e2e"] == 1.0 and len(seen) == 2 and seen[0] != seen[1]      # 卡 20 ms 的那次留下，没有再测第三次
+    void = (tmp_path / "run" / "void.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(void) == 1 and '"mem_stall_ms": 500.0' in void[0]
+    raw = (tmp_path / "run" / "raw.jsonl").read_text(encoding="utf-8")
+    assert '"mem_stall_ms": 20.0' in raw and '"attempt": 1' in raw
+
+
+def test_memory_stall_check_stops_after_the_retry_limit(tmp_path, monkeypatch):
+    from rsi import measure
+    from rsi.measure import Bench
+    cfg = Config(service_cmd=["x"], allowed_paths=["a"], mem_stall_max_ms=100, mem_stall_retries=1,
+                 workloads=[{"name": "W0", "role": "primary", "prompt_len": 8, "max_tokens": 4, "requests": 1}])
+    b = Bench(cfg, tmp_path, tmp_path / "wt", tmp_path / "run", {"压测": 0.0})
+    t = iter(range(0, 10_000_000, 1_000_000))                                 # 每次都卡 1 秒
+    monkeypatch.setattr(measure, "mem_stall_us", lambda: next(t))
+    calls = []
+    monkeypatch.setattr(measure, "run_requests", lambda *a, **k: calls.append(1) or (
+        [{"ttft": 0.1, "tpot": 0.01, "e2e": 1.0, "n_out": 4, "usage_out": 4}], 1.0))
+    b.run_on(SimpleNamespace(port=1), cfg.workloads[0], "abc", "t")
+    assert len(calls) == 2 and '"mem_stall_ms": 1000.0' in (tmp_path / "run" / "raw.jsonl").read_text()
+
+
+def test_no_psi_means_no_stall_check(tmp_path, monkeypatch):
+    from rsi import measure
+    monkeypatch.setattr(measure, "PSI_MEMORY", tmp_path / "missing")
+    assert measure.mem_stall_us() is None
+    (tmp_path / "psi").write_text("some avg10=0.00 avg60=3.58 avg300=11.62 total=5121939253\n"
+                                  "full avg10=0.00 avg60=3.58 avg300=11.62 total=5120567517\n")
+    monkeypatch.setattr(measure, "PSI_MEMORY", tmp_path / "psi")
+    assert measure.mem_stall_us() == 5121939253
+
+
+def test_workspace_ignores_bytecode_the_agent_leaves_behind(tmp_path):
+    (tmp_path / "tpl" / "pkg").mkdir(parents=True)
+    (tmp_path / "tpl" / "pkg" / "m.py").write_text("x = 1\n")
+    r = tmp_path / "repo"
+    repo.init_workspace(tmp_path / "tpl", r)
+    (r / "pkg" / "__pycache__").mkdir()
+    (r / "pkg" / "__pycache__" / "m.cpython-311.pyc").write_bytes(b"\0")
+    (r / "pkg" / "n.pyc").write_bytes(b"\0")
+    assert repo.commit_all(r, "only bytecode") is None
+    (r / "pkg" / "m.py").write_text("x = 2\n")
+    c = repo.commit_all(r, "real edit")
+    assert repo.changed_paths(r, f"{c}~1", c) == ["pkg/m.py"]
+
+
+def test_ready_cmd_runs_once_the_service_answers(tmp_path):
+    from rsi.service import Service, ServiceError
+    server = [sys.executable, "-c",
+              "import http.server,sys\n"
+              "class H(http.server.BaseHTTPRequestHandler):\n"
+              "    def do_GET(s): s.send_response(200); s.end_headers()\n"
+              "    def log_message(s,*a): pass\n"
+              "http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n", "{port}"]
+    mark = tmp_path / "ready.txt"
+    ok = [sys.executable, "-c", f"open(r'{mark}','w').write('{{port}}')"]
+    with Service(server, tmp_path, tmp_path / "s.log", 20, {"服务启动": 0.0}, ready_cmd=ok) as svc:
+        assert mark.read_text() == str(svc.port)
+    bad = [sys.executable, "-c", "raise SystemExit(3)"]
+    with pytest.raises(ServiceError, match="就绪后的命令失败"):
+        with Service(server, tmp_path, tmp_path / "s2.log", 20, {"服务启动": 0.0}, ready_cmd=bad):
+            pass
+
+
+def test_service_start_is_retried_after_a_flaky_failure(tmp_path):
+    from rsi.service import Service, ServiceError
+    flag = tmp_path / "failed-once"
+    server = [sys.executable, "-c",
+              "import http.server,os,sys\n"
+              f"flag = r'{flag}'\n"
+              "if not os.path.exists(flag):\n"
+              "    open(flag, 'w').close(); sys.exit(1)\n"
+              "class H(http.server.BaseHTTPRequestHandler):\n"
+              "    def do_GET(s): s.send_response(200); s.end_headers()\n"
+              "    def log_message(s,*a): pass\n"
+              "http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n", "{port}"]
+    with pytest.raises(ServiceError, match="提前退出"):
+        with Service(server, tmp_path, tmp_path / "a.log", 20, {"服务启动": 0.0}):
+            pass
+    flag.unlink()
+    with Service(server, tmp_path, tmp_path / "b.log", 20, {"服务启动": 0.0}, retries=1) as svc:
+        assert svc.port and flag.exists()
+    assert "第 1 次启动失败，重试" in (tmp_path / "b.log").read_text(encoding="utf-8")

@@ -20,7 +20,7 @@ from .stats import METRICS, CI, cis_from_rounds, judge, noise_from_aa, tolerance
 NAMES = {"improve": "改善", "insufficient": "证据不足", "regress": "退化", "rejected": "拒收"}
 # 续跑需要的全部状态。每验收完一个候选就落盘一次。
 STATE_KEYS = ("baseline", "best", "edit_start", "noise", "aa", "base_metrics", "best_metrics",
-              "deterministic", "n", "stale", "stacked", "entries", "agent_calls")
+              "deterministic", "n", "stale", "stacked", "entries", "agent_calls", "calls", "idle")
 
 
 def ms(seconds: float) -> str:
@@ -55,6 +55,8 @@ class Controller:
         self.agent_calls: list[dict] = []         # 每次调用 Agent 的用量，没有留下改动的那一轮也算
         self.deterministic = True
         self.n = self.stale = 0
+        self.calls = 0                            # 单 Agent 模式调用 Agent 的次数，出错和没有留下改动的也算
+        self.idle = 0                             # 连续几次调用没有留下改动（keep_going 时才会大于 0）
         self.stop_reason = ""
         self.fleet: dict | None = None            # 多 Agent 模式的汇总，report 用
         self.loop_s = 0.0                         # 闭环本身的墙钟时间，不含标定、消融和交付比较
@@ -91,7 +93,8 @@ class Controller:
             n = cfg.aa_comparisons if wl.role == "primary" else cfg.aa_guard_comparisons
             comps, pairs = [], []
             for i in range(n):
-                rounds = self.bench.compare(self.baseline, self.baseline, wl, cfg.rounds, f"aa-{wl.name}-{i}")
+                rounds = self.bench.compare(self.baseline, self.baseline, wl, cfg.rounds, f"aa-{wl.name}-{i}",
+                                            key=f"aa-{i}")
                 comps.append(cis_from_rounds(rounds))
                 pairs += rounds
             self.noise[wl.name] = {"n": len(pairs), "rms": {
@@ -197,7 +200,8 @@ class Controller:
                 if res["real"]:
                     return done("rejected", "正确性", f"{len(res['real'])} 条回放与基线实质分叉")
                 if not res["ok"]:
-                    return done("rejected", "正确性", f"logprob 漂移 {res['max_drift']:.1e} 超限")
+                    return done("rejected", "正确性", f"logprob 漂移 {res['max_drift']:.1e}，超过上限 {cfg.drift_tol:g}"
+                                "（只改运算顺序的漂移在 1e-15 量级，到 1e-7 量级多半是降低了数值精度）")
                 screen = self.bench.run_on(svc, wl, commit, f"{tag}-screen")
         except ServiceError as ex:
             return done("rejected", "服务启动", str(ex))
@@ -236,7 +240,7 @@ class Controller:
             metrics = {wl.name: {m: mean(r["b"][m] for r in rounds) for m in METRICS}}
             e["guards"] = {}
             for g in cfg.guards:
-                grounds = self.bench.compare(self.best, commit, g, cfg.rounds, f"{tag}-{g.name}")
+                grounds = self.bench.compare(self.best, commit, g, cfg.rounds, f"{tag}-{g.name}", key=tag)
                 gcis, gtol = cis_from_rounds(grounds), self.tol(g.name, len(grounds))
                 e["guards"][g.name] = {m: c.as_dict() for m, c in gcis.items()}
                 if judge(gcis, gtol, []) == "regress":
@@ -276,6 +280,8 @@ class Controller:
             return f"已到候选上限 {cfg.max_candidates} 个"
         if cfg.patience and self.stale >= cfg.patience:
             return f"连续 {self.stale} 个候选没有成为最佳版"
+        if cfg.max_calls and self.calls >= cfg.max_calls:
+            return f"已用满 {cfg.max_calls} 次 Agent 调用"
         return ""
 
     def loop(self) -> None:
@@ -284,7 +290,10 @@ class Controller:
         while not (why := self._stop()):
             repo.checkout(self.repo, self.edit_start)
             n = self.n + 1
-            brief_path = self.run_dir / f"agent-{n:02d}-brief.md"
+            self.calls += 1
+            # 上一次没有留下改动时轮次不变，任务书另存一份，不覆盖上一份
+            brief_path = self.run_dir / (f"agent-{n:02d}-brief-retry{self.idle}.md" if self.idle
+                                         else f"agent-{n:02d}-brief.md")
             brief_path.write_text(brief.render(self, n), encoding="utf-8")
             context = {
                 "round": n, "brief": str(brief_path),
@@ -305,7 +314,7 @@ class Controller:
 
             if error:
                 # Agent 自己出了问题也记一笔，轮次照常往前走；它留下的半截改动在下一轮检出时清掉
-                self.n, self.stale, fails = n, self.stale + 1, fails + 1
+                self.n, self.stale, self.idle, fails = n, self.stale + 1, 0, fails + 1
                 self._record({"n": n, "id": f"agent-error-{n:02d}", "hypothesis": "", "expected": "", "changed": [],
                               "verdict": "rejected", "stage": "Agent", "reason": error})
                 if fails >= 2:
@@ -321,11 +330,16 @@ class Controller:
             card["id"] = safe_id(card.get("id"), n)
             commit = repo.commit_all(self.repo, f"cand-{n:02d}: {card['id']}")
             if commit is None:
+                if cfg.keep_going and cfg.max_calls:
+                    self.idle += 1
+                    self.log(f"第 {self.calls} 次调用 Agent 没有留下改动，还剩 {cfg.max_calls - self.calls} 次，接着调用")
+                    self.save_state()
+                    continue
                 why = "Agent 没有留下改动"
                 self.save_state()
                 break
 
-            self.n = n
+            self.n, self.idle = n, 0
             e = self.evaluate(n, card, self.edit_start, commit)
             if e["verdict"] == "improve":
                 self.best = self.edit_start = commit
@@ -379,7 +393,8 @@ class Controller:
         """基线与最佳版在所有负载上重新比较一次，作为交付数字。"""
         if self.best != self.baseline:
             for wl in self.cfg.workloads:   # 包括留出负载：闭环里没人看到过它，这里第一次测
-                rounds = self.bench.compare(self.baseline, self.best, wl, self.cfg.rounds, f"final-{wl.name}")
+                rounds = self.bench.compare(self.baseline, self.best, wl, self.cfg.rounds, f"final-{wl.name}",
+                                            key="final")
                 cis = cis_from_rounds(rounds)
                 self.final[wl.name] = {
                     "cis": cis,
@@ -416,8 +431,10 @@ class Controller:
             self.resume()
         else:
             self.setup()
-            self.calibrate()
+            # 参照放在标定前面：一次运行里第一次起服务明显偏慢（DGX 上实测前两个请求慢 10–30%），
+            # 参照只比输出不计时，让它吸收掉这次慢启动，A/A 标定就不会被一个离群轮抬高容差。
             self.reference()
+            self.calibrate()
             self.save_state()
         self.loop()
         self.ablate()

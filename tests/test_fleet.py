@@ -187,3 +187,64 @@ def test_one_agent_rotates_through_the_directions_until_the_call_cap(tmp_path):
     (tmp_path / "capped").mkdir()
     ctl, fleet = _fleet(tmp_path / "capped", plans, 1, rotate=True, max_calls=3)
     assert [e["id"] for e in ctl.entries] == ["a1", "b1", "c1"] and fleet.calls == 3
+
+
+class _ListAgent:
+    """单 Agent：按顺序给出候选，"none" 表示这次调用不改。记下每次收到的任务书。"""
+
+    def __init__(self, plan):
+        self.plan, self.briefs = list(plan), []
+
+    def propose(self, workspace, context):
+        from pathlib import Path
+        from rsi.agents import apply_edits
+        self.briefs.append((Path(context["brief"]).name, Path(context["brief"]).read_text(encoding="utf-8")))
+        c = self.plan.pop(0)
+        if c == "none":
+            return {"id": "nothing", "hypothesis": "", "expected": ""}
+        apply_edits(workspace, c["edits"], c["id"])
+        return {k: v for k, v in c.items() if k != "edits"}
+
+
+def _single(tmp_path, plan, **over):
+    tpl = tmp_path / "tpl"
+    tpl.mkdir()
+    (tpl / "a.py").write_text("x = 1\n\n\n\ny = 1\n", encoding="utf-8")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    cfg = Config(engine_template="tpl", service_cmd=["x"], allowed_paths=["a.py"], workloads=[
+        {"name": "W0", "role": "primary", "prompt_len": 8, "max_tokens": 4}], **over)
+    agent = _ListAgent(plan)
+    ctl = FakeCtl(cfg, agent, tmp_path, run_dir)
+    ctl.setup()
+    ctl.loop()
+    return ctl, agent
+
+
+def test_keep_going_uses_up_the_calls(tmp_path):
+    plan = [_cand("foo", "x = 1\n", "x = 1\nfoo = 1\n"), "none", "none",
+            _cand("bar", "y = 1\n", "y = 1\nbar = 2\n"), "none", "none"]
+    ctl, agent = _single(tmp_path, plan, max_calls=5, keep_going=True)
+    assert ctl.calls == 5 and ctl.stop_reason == "已用满 5 次 Agent 调用"
+    assert [e["id"] for e in ctl.entries] == ["foo", "bar"] and all(e["verdict"] == "improve" for e in ctl.entries)
+    names = [b[0] for b in agent.briefs]
+    assert names == ["agent-01-brief.md", "agent-02-brief.md", "agent-02-brief-retry1.md",
+                     "agent-02-brief-retry2.md", "agent-03-brief.md"]
+    assert "没有留下改动" not in agent.briefs[1][1]
+    assert "包括这一次还剩 3 次" in agent.briefs[2][1] and "包括这一次还剩 2 次" in agent.briefs[3][1]
+    assert "没有留下改动" not in agent.briefs[4][1]       # 成功提交过一个候选，提示就不再出现
+
+
+def test_without_keep_going_one_empty_call_ends_the_loop(tmp_path):
+    plan = [_cand("foo", "x = 1\n", "x = 1\nfoo = 1\n"), "none", "none"]
+    ctl, agent = _single(tmp_path, plan, max_calls=5)
+    assert ctl.calls == 2 and ctl.stop_reason == "Agent 没有留下改动" and len(agent.briefs) == 2
+
+
+def test_nohint_config_differs_only_in_direction_focus():
+    from rsi.config import load
+    a, b = load("task.toml"), load("task.nohint.toml")
+    assert [d.name for d in a.directions] == [d.name for d in b.directions]
+    assert all(x.focus != y.focus for x, y in zip(a.directions, b.directions))
+    strip = lambda c: c.model_dump(exclude={"directions"})
+    assert strip(a) == strip(b)

@@ -35,14 +35,30 @@ def pin(pid: int | None, cpus: list[int]) -> bool:
 
 class Service:
     def __init__(self, cmd: list[str], cwd: Path, log_path: Path, ready_timeout: float, clock: dict,
-                 env: dict[str, str] | None = None, cpus: list[int] | None = None):
+                 env: dict[str, str] | None = None, cpus: list[int] | None = None,
+                 stop_cmd: list[str] | None = None, ready_cmd: list[str] | None = None, retries: int = 0):
         self.cmd, self.cwd, self.log_path = cmd, cwd, log_path
+        self.stop_cmd, self.ready_cmd = stop_cmd or [], ready_cmd or []
         self.ready_timeout, self.clock = ready_timeout, clock
         self.env, self.cpus = env or {}, cpus or []
+        self.retries = retries
         self.port = 0
         self.proc: subprocess.Popen | None = None
 
     def __enter__(self) -> "Service":
+        for attempt in range(self.retries + 1):
+            try:
+                return self._start()
+            except ServiceError as ex:
+                if attempt == self.retries:
+                    raise
+                note = f"rsi: 第 {attempt + 1} 次启动失败，重试：{str(ex)[:300]}"
+                print(f"  {self.log_path.name}：服务启动失败，重试（{attempt + 1}/{self.retries}）", flush=True)
+                with open(self.log_path, "a", encoding="utf-8") as f:
+                    f.write(f"\n{note}\n\n")
+        raise AssertionError("unreachable")
+
+    def _start(self) -> "Service":
         t0 = perf_counter()
         self.port = free_port()
         cmd = [c.format(python=sys.executable, port=self.port) for c in self.cmd]
@@ -56,6 +72,12 @@ class Service:
             if perf_counter() - t0 > self.ready_timeout:
                 self._fail("服务就绪超时")
             time.sleep(0.02)
+        if self.ready_cmd:
+            self._log.flush()
+            r = subprocess.run([c.format(port=self.port) for c in self.ready_cmd], stdout=self._log,
+                               stderr=subprocess.STDOUT, timeout=300, check=False)
+            if r.returncode != 0:
+                self._fail(f"就绪后的命令失败，返回码 {r.returncode}")
         self.clock["服务启动"] += perf_counter() - t0
         return self
 
@@ -79,6 +101,10 @@ class Service:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
+        if self.stop_cmd and self.port:
+            # 服务跑在容器里时，杀掉 docker run 客户端不一定能停掉容器，显存也就不会释放
+            subprocess.run([c.format(port=self.port) for c in self.stop_cmd], stdout=self._log,
+                           stderr=subprocess.STDOUT, timeout=180, check=False)
         self._log.close()
 
     def _fail(self, why: str) -> None:

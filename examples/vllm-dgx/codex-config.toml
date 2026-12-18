@@ -1,0 +1,8 @@
+# Codex 接 DGX 上的 DeepSeek-V4-Flash（00ba 上的 vLLM，OpenAI responses 接口），不需要外部 token
+model = "ds-0731"
+model_provider = "dgx"
+
+[model_providers.dgx]
+name = "DeepSeek-V4-Flash on DGX"
+base_url = "http://192.168.110.139:8000/v1"
+wire_api = "responses"

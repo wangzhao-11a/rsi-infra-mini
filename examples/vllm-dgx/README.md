@@ -1,0 +1,90 @@
+# 在真实 vLLM 上跑完整闭环（DGX Spark）
+
+Agent 改 vLLM 的 Python 源码，控制器在一块 GB10 上起 vLLM 实测、验收、选版。Agent 用的是局域网里另一组 DGX 上部署的
+DeepSeek-V4-Flash，通过 Codex 命令行调用，不需要任何外部 token，和行内只能用内部模型的情况一样。
+
+## 文件
+
+| 文件 | 用途 |
+|---|---|
+| `task.toml` | 任务配置：负载、裁判参数、正确性门槛、写进任务书的运行环境说明 |
+| `make-template.sh` | 从 vLLM 镜像里取出 vllm 包的 `.py` 和 `.json`，作为引擎模板 `tpl/` |
+| `serve-vllm.sh` | 服务命令：把工作区里和镜像不同的文件覆盖到镜像里装好的 vllm 上，再起 `vllm serve` |
+| `Dockerfile.agent` | Agent 的沙箱镜像：只有 Codex 命令行、git、ripgrep、python3 |
+| `agent-codex.sh` | Agent 命令：在沙箱容器里跑 `codex exec`，容器里只挂进工作区 |
+| `codex-config.toml` | Codex 接 DeepSeek 的配置（OpenAI responses 接口） |
+| `card.py` | 从 Agent 最后一条回复里取出假设卡 |
+
+## 准备
+
+```bash
+bash make-template.sh
+docker build -t rsi-agent:codex -f Dockerfile.agent .
+python3 -m venv --system-site-packages ~/rsi-dgx/venv && ~/rsi-dgx/venv/bin/pip install -r ../../requirements.txt
+```
+
+`task.toml` 和两个脚本里写死了 `/home/admin/...` 的路径和 DeepSeek 服务的地址，换机器要改。
+
+## 运行
+
+```bash
+cd ../..   # 仓库根目录
+python -m rsi run --config examples/vllm-dgx/task.toml \
+  --agent-cmd "bash $PWD/examples/vllm-dgx/agent-codex.sh"
+```
+
+运行要几个小时，放在后台跑；远程启动时用进程号文件防止重复启动，停的时候按进程号停，
+不要按命令行文字匹配进程（`--agent-cmd` 的参数里带着脚本路径，会误伤控制器）。
+停要用 `kill -TERM`：后台启动的进程继承了"忽略 SIGINT"，`kill -INT` 不起作用。
+SIGTERM 不会走清理，停完再按名字删服务容器：`docker rm -f rsi-svc-<端口>`。
+
+## 2026-12-16 实测的测量条件
+
+- 起一次服务 220–240 秒（加载权重 76 秒、即时编译约 60 秒、捕获 CUDA 图 19 秒），停 20–30 秒。
+- 同一次启动里各组只差约 0.15%；重启一次整体偏约 1%。所以每组还是重启，但打开了 `share_starts`：
+  一次启动把各负载都测完，主负载和守卫负载的比较共用这些启动。
+- 逐个发请求的贪心解码逐位一致，跨启动也一致；同样的提示词拼成一批算，会在前两名几乎打平处分叉，
+  分叉前 logprob 最多差约 0.5。正确性门槛 `tie_eps`、`drift_tol` 按这个量级定。
+  这个门槛拦不住降低数值精度，那一条目前只靠任务书里的规则和人工检查改动。
+- 一次运行里第一次起服务明显偏慢：第一次完整运行的第一轮 A/A，W0 前两个请求 5.7 s、4.9 s
+  （正常约 4.33 s），这一轮差了 6.9%，其余轮都在 0.3% 以内；均方根算出来的容差因此从 1% 抬到约 4%。
+  所以控制器先建正确性参照（两次启动只比输出不计时），再做标定；预热也从 1 个请求加到 2 个，
+  因为其他启动的前 1–2 个请求也常慢 3–8%。
+- 改了上面两处之后，第二次完整运行（`runs/20261216-153452-run`）的 A/A 容差更大了：W0 8.2%、W1 24%。
+  慢的组出现在随机哪一次启动里，不只是第一次。原因是整台机器一直在换页：vLLM 按 0.80 占 97 GiB
+  （权重 36.5、KV 缓存 24.2），每次启动又读一遍 36.5 GiB 权重进页缓存；sar 显示运行期间每秒换入约 700 页，
+  一直有直接回收，PSI 的内存 full 五分钟均值 11.6%。被换出去的有 openclaw、searxng、收入费用系统，
+  还有控制器自己（压测客户端就在里面）。上午探测时没碰上，当时内存压力小。现在：
+  - 显存占用降到 0.70，KV 缓存还有约 12 GiB，几路并发的短请求远远用不完；
+  - 服务就绪后执行 `drop-weights-cache.py`，丢掉权重文件的页缓存（`ready_cmd`）；
+  - 每组请求前后读 `/proc/pressure/memory`，这一组期间内存卡顿超过 100 ms 就作废，换一批提示词在同一次启动里重测
+    （`mem_stall_max_ms`），作废的组记在 `void.jsonl`，原始数据里每组带 `mem_stall_ms`。
+- 同一次运行里 Agent 三个候选都改了 `low_latency_gemm.py` 里 SM103 的配置表，但 GB10 的计算能力是 (12, 1)，
+  走的是 SM121 那张表，三个改动都不会执行（回放漂移为 0，判定是证据不足，没有误收）。
+  `service_desc` 现在写明了 sm_121 和"只有 (12, 1) 那一支会执行"。另外工作区把 `__pycache__/`、`*.pyc`
+  写进 `.git/info/exclude`，Agent 跑 Python 留下的字节码不再算改动。
+- 第三次完整运行（`runs/20261216-205137-run`）改完内存之后，测过的 16 组请求期间内存卡顿都不到 1 ms，
+  W0、W1 的 A/A 两轮都在 ±0.6% 以内；W2 有一轮差 4.9%，当时没有卡顿，是这个四路并发负载自己的波动。
+  但第 7 次启动时 vLLM 自己没起来：GDN 预热内核报 `CUDA_LAUNCH_INVALID_CONFIG`，接着 Triton 报
+  `operation not permitted`，前两次运行 58 次启动都没出过。控制器没有启动重试，整个运行在标定阶段崩了。
+  现在 `start_retries = 2`：启动失败换个端口重起，失败记录写在该次启动的日志里。
+  另外起服务读权重的那一两分钟仍在换页（pswpout 每秒一千多页），只是不再落在测量的时间段里。
+
+## 2026-12-17 第四次完整运行（`runs/20261216-213411-run`）
+
+12-16 21:34 开始，12-17 00:42 结束，总耗时 11286 秒。闭环完整跑完，没有候选被采纳，最佳版仍是基线
+`2968eb766165`。
+
+- 测量条件达标：基线回放两次逐位一致；A/A 6 轮，W0/W1/W3 的 e2e 3 轮容差都是 1.0%，W2 为 3.7%；
+  16 组测量期间内存卡顿最大 2.6 ms，没有组作废。
+- 候选 1 `qsa-sm121-tune-table`：把 `vllm/models/qwen4_exp/nvidia/ops/qsa.py` 的 `_is_sm120()`
+  从 `get_device_capability() == (12, 0)` 改成 `is_device_capability_family(120)`，让 GB10/sm_121 走
+  sm_12x 的 QSA 调参表。L1 无真实漂移（`identical 2 / tie_flips 4 / real 0`，`max_drift 0.32`）；
+  主负载 W0 测 5 轮，e2e −0.0%（95% CI −0.5% ~ +0.4%），没越过 1.0% 容差，判证据不足。
+- 候选 2 `agent-error-02`：Agent 命令退出码 124（1500 秒超时），拒收。
+- 第 3 轮 Agent 主动不改（`no-change-round3`）：QSA 的 KV cache 在这台机器上是 bf16，预填充走
+  FlashInfer C++ QSA，30 层 GDN、MoE（DeepGemm）和采样都在不可改的编译扩展里；可改的 `vllm/`
+  Python 层没有找到值得做且低风险的 lever。闭环以“Agent 没有留下改动”结束。
+- 时间账：服务启动 5409 s（48%）、Agent 3652 s（32%）、压测 1997 s（18%）、其他 188 s。
+  4 小时预算扣掉约 80 分钟标定，只能完整测 2–3 个候选。下一个瓶颈是候选质量和验证成本，
+  不是判定规则；需要先给 Agent 热点信息（或热重载验证）再继续跑。

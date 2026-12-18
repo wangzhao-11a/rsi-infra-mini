@@ -39,6 +39,8 @@ def render(ctl, n: int, view: dict | None = None) -> str:
         f"- 只能修改这些路径下的文件：{paths}。改动落到别处，整个候选拒收。",
         "- 输出必须和基线一致。裁判用固定的提示词做贪心解码回放，词元序列出现实质分叉，"
         f"或者 logprob 漂移超过 {cfg.drift_tol:g}，拒收。浮点运算顺序变化带来的更小差异是允许的。",
+        "- 不得降低数值精度：不能把计算改成更低精度的数据类型（例如 float64 改成 float32、float16），"
+        "也不能用近似算法代替原来的计算。上面的漂移上限就是按双精度定的，单精度的误差在 1e-7 量级，一定拒收。",
         "- 一轮只做一处改动，对应一个假设。几处改动混在一起，裁判没法归因。",
         "- 你不能运行代码，也不需要自己测。裁判会起服务实测，结果写进下一轮的任务书。",
         "- 觉得没有值得做的改动了，就不要改任何文件，直接说明理由。", "",
@@ -58,8 +60,10 @@ def render(ctl, n: int, view: dict | None = None) -> str:
     cmd = " ".join(c.format(python="python", port="<端口>") for c in cfg.service_cmd)
     L += ["", "# 运行环境", "",
           "每次测量都重新启动服务，" + ("一次只发一个请求。" if all(w.concurrency == 1 for w in cfg.visible)
-                                 else "请求有并发。"), "",
-          f"- 启动命令：`{cmd}`",
+                                 else "请求有并发。"), ""]
+    if cfg.service_desc:
+        L += [cfg.service_desc.strip(), ""]
+    L += [f"- 启动命令：`{cmd}`" if not cfg.service_desc else "- 启动方式见上",
           "- 环境变量：" + ("、".join(f"`{k}={v}`" for k, v in cfg.service_env.items()) or "没有额外设置"),
           "- 绑核：" + (f"服务进程绑在 {len(cfg.service_cpus)} 个逻辑核上" if cfg.service_cpus else "不绑")]
 
@@ -72,6 +76,11 @@ def render(ctl, n: int, view: dict | None = None) -> str:
                  "它们没有测出退化，也没有测出收益。你可以在它们之上继续改。")
     else:
         L.append("工作区检出的就是当前最佳版。")
+    if not view and getattr(ctl, "idle", 0):
+        # 只说还有几次机会，不给任何方向上的提示：这一条是用来和分方向的任务书对照的
+        left = ctl.cfg.max_calls - ctl.calls + 1
+        L.append(f"上一次调用你没有留下改动。这次运行一共可以调用你 {ctl.cfg.max_calls} 次，包括这一次还剩 {left} 次。"
+                 "请换个地方再找找；确实没有值得做的改动，就不要改。")
     if view and view.get("redo"):
         r = view["redo"]
         L.append(f"你上一个候选 {r['id']}（{_cell(r['hypothesis'])}）没有验收：{r['reason']}。"

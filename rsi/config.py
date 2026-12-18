@@ -33,6 +33,25 @@ class Config(BaseModel):
     service_cmd: list[str]          # {python} 和 {port} 会被替换
     service_env: dict[str, str] = {}  # 追加给服务进程的环境变量，例如限制 BLAS 线程数
     service_cpus: list[int] = []    # 服务进程绑定的逻辑核；留空不绑
+    # 服务接口：toy 是玩具引擎自己的流式格式；openai 是 OpenAI 兼容的 /v1/completions（vLLM、SGLang）
+    api: Literal["toy", "openai"] = "toy"
+    model: str = ""                 # openai 接口请求里的 model 字段
+    stop_cmd: list[str] = []        # 停服务之后再执行的命令，{port} 会被替换；例如 docker rm -f，保证容器真的没了
+    ready_cmd: list[str] = []       # 服务就绪之后、开始测之前执行的命令，{port} 会被替换；例如丢掉权重文件的页缓存
+    # 服务启动失败时重试的次数。真实引擎偶尔会启动失败（2026-12-16 DGX 上第 65 次启动，GDN 预热内核报 CUDA 错误），
+    # 不重试的话标定阶段整个运行崩掉，快筛阶段则把候选错判成"服务启动"失败。候选真把服务改坏时每次都会失败，多花几次启动
+    start_retries: int = 0
+    request_timeout_s: float = 60.0
+    # 测量有效性：每组请求前后读系统的内存压力计数（Linux 的 /proc/pressure/memory，some 那一行），
+    # 这一组期间内存卡顿超过这么多毫秒就作废，换一批提示词在同一次启动里重测，最多重测 mem_stall_retries 次。
+    # 0 表示不查；没有这个文件的系统上也不查
+    mem_stall_max_ms: float = 0.0
+    mem_stall_retries: int = 2
+    replay_texts: list[str] = []    # 正确性回放用的固定提示词；留空用随机生成的
+    # 一次启动把各负载都测一遍，主负载和守卫负载的比较共用这些启动。真实引擎起一次服务要几分钟，
+    # 比测量本身贵得多时打开。留出负载只在标定和交付时测
+    share_starts: bool = False
+    service_desc: str = ""          # 写进任务书「运行环境」：服务怎么起、跑在什么硬件上；留空写启动命令
     client_cpus: list[int] = []     # 控制器和压测客户端绑定的逻辑核；留空不绑
     agent_cpus: list[int] = []      # 多 Agent 模式下 Agent 进程绑定的逻辑核；留空用前两组以外的所有核
     allowed_paths: list[str]        # Agent 可以修改的路径前缀
@@ -49,7 +68,9 @@ class Config(BaseModel):
     time_budget_s: float = 1800.0
     max_candidates: int = 0         # 候选个数上限；0 表示不限
     patience: int = 0               # 连续这么多个候选没有成为最佳版就停；0 表示不限
-    ablation: bool = True           # 闭环结束后做留一消融
+    max_calls: int = 0              # 单 Agent 调用 Agent 的总次数上限，没有留下改动的那次也算；0 表示不限
+    keep_going: bool = False        # Agent 没有留下改动时不结束，接着调用，直到用满 max_calls
+    ablation: bool = True          # 闭环结束后做留一消融
     # 多 Agent 模式（python -m rsi fleet）
     directions: list[Direction] = []
     agents: int = Field(default=3, gt=0)   # 同时干活的 Agent 个数
@@ -57,8 +78,10 @@ class Config(BaseModel):
     aging_s: float = 300.0          # 快筛过的候选排队超过这么久，不再按潜力排，先做完整比较
     replay_prompts: int = 6
     replay_tokens: int = 24
-    tie_eps: float = 1e-6           # 分叉处前两名 logprob 之差小于它，算并列翻转
-    drift_tol: float = 1e-6         # 分叉之前允许的 logprob 漂移
+    tie_eps: float = 1e-9           # 分叉处前两名 logprob 之差小于它，算并列翻转；和 drift_tol 一样按双精度定
+    # 分叉之前允许的 logprob 漂移。按双精度定：只改运算顺序的漂移在 1e-15 量级，
+    # 改成单精度在 1e-7 量级（2026-12-15 两次真实运行里 Agent 这样做过，当时的上限 1e-6 放行了）
+    drift_tol: float = 1e-9
 
     @model_validator(mode="after")
     def _one_primary(self):
@@ -76,6 +99,11 @@ class Config(BaseModel):
             if bad:
                 raise ValueError(f"方向「{d.name}」的可改路径超出了全局范围：{bad}")
         return self
+
+    @property
+    def api_spec(self) -> dict | None:
+        """传给压测客户端：None 是玩具引擎的格式。"""
+        return {"model": self.model} if self.api == "openai" else None
 
     @property
     def primary(self) -> Workload:

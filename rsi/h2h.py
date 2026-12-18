@@ -32,23 +32,40 @@ def _pct(r: float) -> str:
     return f"{(r - 1) * 100:+.1f}%"
 
 
-def rebuild(root: Path, cfg: Config, ws: Path, runs: list[Path]) -> tuple[Path, str, list[str]]:
-    """在 ws 下重建引擎，把每次运行的 final.diff 打在基线上，核对源码指纹和当时记录的一致。"""
+def at_candidate(r: Path, n: int) -> tuple[Path, str]:
+    """一次运行在候选 n 成为最佳版时的源码：那个候选相对基线的差异，和当时记录的源码指纹。"""
+    state = json.loads((r / "state.json").read_text(encoding="utf-8"))
+    e = next((e for e in state["entries"] if e["n"] == n), None)
+    if e is None or e["verdict"] != "improve":
+        raise SystemExit(f"{r.name} 的候选 {n} 没有成为最佳版，不能取它当时的版本")
+    return r / e["dir"] / "source-changes.diff", e["tree"]
+
+
+def rebuild(root: Path, cfg: Config, ws: Path, runs: list[Path],
+            cuts: list[int | None] | None = None) -> tuple[Path, str, list[str]]:
+    """在 ws 下重建引擎，把每次运行的 final.diff 打在基线上，核对源码指纹和当时记录的一致。
+
+    cuts 里给了候选编号的运行，不取最后的最佳版，取那个候选成为最佳版时的源码。
+    """
     repo.rmtree_force(ws)
     ws.mkdir(parents=True)
     eng = ws / "engine"
     base = repo.init_workspace(root / cfg.engine_template, eng)
     commits = []
-    for r in runs:
+    for r, cut in zip(runs, cuts or [None] * len(runs)):
         repo.checkout(eng, base)
-        diff = r / "final.diff"
+        if cut:
+            diff, want = at_candidate(r, cut)
+        else:
+            diff, want = r / "final.diff", None
         if not diff.exists() or not diff.read_text(encoding="utf-8").strip():
             commits.append(base)    # 那次运行交付的就是基线
             continue
         repo.apply_patch(eng, diff.read_text(encoding="utf-8"))
         c = repo.commit_all(eng, r.name)
-        state = json.loads((r / "state.json").read_text(encoding="utf-8"))
-        want = next((e["tree"] for e in state["entries"] if e.get("commit") == state["best"][:12]), None)
+        if not cut:
+            state = json.loads((r / "state.json").read_text(encoding="utf-8"))
+            want = next((e["tree"] for e in state["entries"] if e.get("commit") == state["best"][:12]), None)
         got = repo.tree_hash(eng, c)[:12]
         if want and want != got:
             raise SystemExit(f"{r.name} 的最佳版重建出来的源码指纹 {got} 和当时记录的 {want} 不一致")
@@ -77,12 +94,14 @@ def t_interval(logs: list[float], level: float = 0.95) -> tuple[float, float, fl
     return float(np.exp(m)), float(np.exp(m - half)), float(np.exp(m + half))
 
 
-def run(root: Path, run_dir: Path, runs: list[Path], labels: list[str], rounds: int) -> Path:
+def run(root: Path, run_dir: Path, runs: list[Path], labels: list[str], rounds: int,
+        cuts: list[int | None] | None = None) -> Path:
     if len(labels) != len(runs):
         raise SystemExit("--labels 的个数要和运行目录一样多")
+    cuts = cuts or [None] * len(runs)
     cfg = load(runs[0] / "task.toml")     # 用第一次运行当时的配置，负载和比较方式都一样
     ws = root / "workspace-h2h"
-    eng, base, commits = rebuild(root, cfg, ws, runs)
+    eng, base, commits = rebuild(root, cfg, ws, runs, cuts)
     # 同一份源码只测一次：按源码指纹去重
     by_tree: dict[str, str] = {}
     for c in [base, *commits]:
@@ -108,6 +127,10 @@ def run(root: Path, run_dir: Path, runs: list[Path], labels: list[str], rounds: 
         return [float(np.log(b[m] / a[m])) for a, b in zip(data[wl][base], data[wl][v])]
 
     sums = [json.loads((r / "summary.json").read_text(encoding="utf-8")) for r in runs]
+    for i, (r, cut) in enumerate(zip(runs, cuts)):
+        if cut:   # 回退到候选 cut 的运行：成为最佳版的个数只数到它为止，调用次数和花费照实
+            st = json.loads((r / "state.json").read_text(encoding="utf-8"))
+            sums[i] = dict(sums[i], accepted=sum(e["verdict"] == "improve" and e["n"] <= cut for e in st["entries"]))
     arms = list(dict.fromkeys(arm_of(x) for x in labels))
     wls = cfg.workloads
 
@@ -121,12 +144,13 @@ def run(root: Path, run_dir: Path, runs: list[Path], labels: list[str], rounds: 
          "## 1　每次运行", "",
          "| 运行 | 目录 | Agent | 调用次数 | 美元 | 候选 / 成为最佳版 | 证据不足 / 退化 / 拒收 | 合并冲突 | 闭环秒 | 停下的原因 |",
          "|---|---|---|---|---|---|---|---|---|---|"]
-    for lab, r, s in zip(labels, runs, sums):
+    for lab, r, s, cut in zip(labels, runs, sums, cuts):
         f = s.get("fleet") or {}
         who = ("1 个，轮换方向" if f.get("rotate") else f"{f['agents']} 个并行") if f else "1 个"
         calls = f.get("calls", s["agent_calls"]) if f else s["agent_calls"]
         v = s["verdicts"]
-        L.append(f"| {lab} | `{r.name}` | {who} | {calls} | {s['cost_usd'] or 0:.2f} | {s['candidates']} / {s['accepted']} | "
+        where = f"`{r.name}`" + (f"，取候选 {cut} 时的最佳版" if cut else "")
+        L.append(f"| {lab} | {where} | {who} | {calls} | {s['cost_usd'] or 0:.2f} | {s['candidates']} / {s['accepted']} | "
                  f"{v['insufficient']} / {v['regress']} / {v['rejected']} | {f.get('conflicts', 0)} | {s['loop_s']:.0f} | "
                  f"{s['stop_reason']} |")
     L += ["", "## 2　每次运行的最佳版相对基线（端到端，同一段时间里测）", "",

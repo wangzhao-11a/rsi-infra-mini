@@ -14,6 +14,19 @@ from .config import Config, Workload
 from .loadgen import InvalidMeasurement, make_prompt, make_salt, run_requests
 from .service import Service
 
+PSI_MEMORY = Path("/proc/pressure/memory")
+
+
+def mem_stall_us() -> int | None:
+    """系统开机以来因内存不足（回收、换页）卡住的累计微秒数，PSI 的 some 一行。没有这个文件时返回 None。"""
+    try:
+        for line in PSI_MEMORY.read_text().splitlines():
+            if line.startswith("some"):
+                return int(line.rsplit("total=", 1)[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
 
 class Bench:
     def __init__(self, cfg: Config, repo_dir: Path, wt_root: Path, run_dir: Path, clock: dict):
@@ -22,27 +35,55 @@ class Bench:
         (run_dir / "logs").mkdir(parents=True, exist_ok=True)
         self._salt = random.Random(20261214)
         self._seq = itertools.count(len(list((run_dir / "logs").glob("*.log"))) + 1)  # 续跑时接着编号
+        self._shared: dict[tuple, dict] = {}    # share_starts：(A, B, 比较的名字, 轮, 哪一边) → 各负载的汇总
 
     def serve(self, commit: str, tag: str) -> Service:
         cwd = repo.worktree(self.repo, self.wt_root, commit)
         log = self.run_dir / "logs" / f"{next(self._seq):04d}-{tag}.log"
         return Service(self.cfg.service_cmd, cwd, log, self.cfg.ready_timeout_s, self.clock,
-                       env=self.cfg.service_env, cpus=self.cfg.service_cpus)
+                       env=self.cfg.service_env, cpus=self.cfg.service_cpus, stop_cmd=self.cfg.stop_cmd,
+                       ready_cmd=self.cfg.ready_cmd, retries=self.cfg.start_retries)
+
+    def _requests(self, svc: Service, wl: Workload) -> tuple[list[dict], float]:
+        # 每次都换一批提示词：重测时用同样的提示词会命中前缀缓存
+        words = self.cfg.api == "openai"
+        prompts = [make_prompt(wl.name, wl.prompt_len, i, make_salt(self._salt), words) for i in range(wl.requests)]
+        warm = [make_prompt(wl.name, wl.prompt_len, 10_000 + i, make_salt(self._salt), words)
+                for i in range(self.cfg.warmup)]
+        t0 = perf_counter()
+        try:
+            return run_requests(svc.port, prompts, wl.max_tokens, wl.concurrency, warm,
+                                api=self.cfg.api_spec, timeout=self.cfg.request_timeout_s)
+        finally:
+            self.clock["压测"] += perf_counter() - t0
 
     def run_on(self, svc: Service, wl: Workload, commit: str, tag: str) -> dict:
-        """在一个已就绪的服务上跑一组请求，返回这一组的汇总。"""
-        prompts = [make_prompt(wl.name, wl.prompt_len, i, make_salt(self._salt)) for i in range(wl.requests)]
-        warm = [make_prompt(wl.name, wl.prompt_len, 10_000 + i, make_salt(self._salt)) for i in range(self.cfg.warmup)]
-        t0 = perf_counter()
-        recs, wall = run_requests(svc.port, prompts, wl.max_tokens, wl.concurrency, warm)
-        self.clock["压测"] += perf_counter() - t0
+        """在一个已就绪的服务上跑一组请求，返回这一组的汇总。
+
+        打开 mem_stall_max_ms 时，这一组期间系统因内存不足卡住太久就作废重测：这时测到的是换页，不是引擎。
+        作废的组记在 void.jsonl 里。重测到上限仍超标就用最后一次，在原始数据里标出卡顿时长。"""
+        limit = self.cfg.mem_stall_max_ms
+        for attempt in range(self.cfg.mem_stall_retries + 1):
+            s0 = mem_stall_us()
+            recs, wall = self._requests(svc, wl)
+            s1 = mem_stall_us()
+            stall = (s1 - s0) / 1000 if s0 is not None and s1 is not None else None
+            if not limit or stall is None or stall <= limit or attempt == self.cfg.mem_stall_retries:
+                break
+            print(f"  {tag}：这一组期间内存卡顿 {stall:.0f} ms，超过 {limit:g} ms，作废重测", flush=True)
+            with (self.run_dir / "void.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"tag": tag, "commit": commit[:12], "workload": wl.name, "attempt": attempt,
+                                    "mem_stall_ms": stall, "e2e": float(np.mean([r["e2e"] for r in recs])),
+                                    "tpot": float(np.mean([r["tpot"] for r in recs]))}) + "\n")
 
         bad = [r for r in recs if r["n_out"] != wl.max_tokens or r["usage_out"] != r["n_out"]]
         if bad:
             raise InvalidMeasurement(f"{len(bad)} 个响应的输出词元数与请求不符（要求 {wl.max_tokens}，实际 {bad[0]['n_out']}）")
+        extra = {} if stall is None else {"mem_stall_ms": stall, "attempt": attempt}
         with self.raw.open("a", encoding="utf-8") as f:
             for i, r in enumerate(recs):
-                f.write(json.dumps({"tag": tag, "commit": commit[:12], "workload": wl.name, "req": i, **r}) + "\n")
+                f.write(json.dumps({"tag": tag, "commit": commit[:12], "workload": wl.name, "req": i, **r, **extra})
+                        + "\n")
         return {
             "ttft": float(np.mean([r["ttft"] for r in recs])),
             "tpot": float(np.mean([r["tpot"] for r in recs])),
@@ -56,12 +97,31 @@ class Bench:
         with self.serve(commit, tag) as svc:
             return self.run_on(svc, wl, commit, tag)
 
-    def compare(self, a: str, b: str, wl: Workload, rounds: int, tag: str, start: int = 0) -> list[dict]:
-        """交错测量：偶数轮先 A 后 B，奇数轮先 B 后 A，每组都重启服务。"""
+    def group_all(self, commit: str, tag: str, holdout: bool) -> dict[str, dict]:
+        """一次启动，各负载按配置里的顺序各测一组。"""
+        wls = [w for w in self.cfg.workloads if holdout or w.role != "holdout"]
+        with self.serve(commit, tag) as svc:
+            return {w.name: self.run_on(svc, w, commit, f"{tag}-{w.name}") for w in wls}
+
+    def compare(self, a: str, b: str, wl: Workload, rounds: int, tag: str, start: int = 0,
+                key: str | None = None) -> list[dict]:
+        """交错测量：偶数轮先 A 后 B，奇数轮先 B 后 A，每组都重启服务。
+
+        share_starts 时，名字（key，默认 tag）相同的比较共用启动：同一轮同一边只起一次服务，
+        各负载在这一次启动里都测过，后来要别的负载直接取结果。"""
+        key = key or tag
         out = []
         for r in range(start, start + rounds):
             res = {}
             for side in (("a", "b") if r % 2 == 0 else ("b", "a")):
-                res[side] = self.group(a if side == "a" else b, wl, f"{tag}-r{r}{side}")
+                commit = a if side == "a" else b
+                if not self.cfg.share_starts:
+                    res[side] = self.group(commit, wl, f"{tag}-r{r}{side}")
+                    continue
+                k = (a, b, key, r, side)
+                if wl.name not in self._shared.get(k, {}):
+                    holdout = wl.role == "holdout" or key.startswith(("aa-", "final"))
+                    self._shared[k] = self.group_all(commit, f"{key}-r{r}{side}", holdout)
+                res[side] = self._shared[k][wl.name]
             out.append(res)
         return out

@@ -15,7 +15,7 @@ from .fleet import Fleet
 from .h2h import run as h2h_run
 from .judgebench import JudgeBench
 
-RUN_OPTS = ("agent", "agent_model", "agent_cmd", "max_candidates", "patience", "time_budget")
+RUN_OPTS = ("agent", "agent_model", "agent_cmd", "max_candidates", "patience", "time_budget", "max_calls", "keep_going")
 
 
 def main() -> None:
@@ -29,6 +29,9 @@ def main() -> None:
     run.add_argument("--max-candidates", type=int, help="候选个数上限，覆盖配置里的值")
     run.add_argument("--patience", type=int, help="连续这么多个候选没有成为最佳版就停，覆盖配置里的值")
     run.add_argument("--time-budget", type=float, help="时间预算（秒），覆盖配置里的值")
+    run.add_argument("--max-calls", type=int, help="调用 Agent 的总次数上限，没有留下改动的那次也算，覆盖配置里的值")
+    run.add_argument("--keep-going", action="store_true", default=None,
+                     help="Agent 没有留下改动时不结束，接着调用，直到用满 --max-calls")
     run.add_argument("--resume", metavar="RUN_DIR", help="接着跑一次中断或停下的运行，给出它在 runs/ 下的目录")
     aa = sub.add_parser("aa", help="只做 A/A 标定，用来体检测量环境")
     aa.add_argument("--config", default="task.toml", help="任务配置，默认 task.toml")
@@ -45,7 +48,8 @@ def main() -> None:
     fl.add_argument("--max-candidates", type=int, help="候选个数上限，覆盖配置里的值")
     fl.add_argument("--time-budget", type=float, help="时间预算（秒），覆盖配置里的值")
     hh = sub.add_parser("h2h", help="头对头：几次运行各自的最佳版放在一起测，不调用 Agent")
-    hh.add_argument("runs", nargs="+", help="运行在 runs/ 下的目录")
+    hh.add_argument("runs", nargs="+",
+                    help="运行在 runs/ 下的目录；写成 目录@N 时取候选 N 成为最佳版时的源码，而不是最后的最佳版")
     hh.add_argument("--labels", nargs="+", help="每次运行在报告里的名字；# 前面相同的算一组，例如 单Agent#1")
     hh.add_argument("--rounds", type=int, default=6, help="每个负载测几轮，默认 6")
     jb = sub.add_parser("judgebench", help="裁判对照实验：单次规则和配对规则判同一批答案已知的候选")
@@ -56,11 +60,13 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.cmd == "h2h":
-        runs = [Path(r).resolve() for r in args.runs]
+        specs = [r.rsplit("@", 1) if "@" in r else (r, None) for r in args.runs]
+        runs = [Path(p).resolve() for p, _ in specs]
+        cuts = [int(c) if c else None for _, c in specs]
         root = runs[0].parent.parent
         run_dir = root / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S-h2h")
         run_dir.mkdir(parents=True)
-        h2h_run(root, run_dir, runs, args.labels or [r.name for r in runs], args.rounds)
+        h2h_run(root, run_dir, runs, args.labels or [r.name for r in runs], args.rounds, cuts)
         return
     if args.cmd == "run" and args.resume:
         run_dir = Path(args.resume).resolve()
@@ -109,6 +115,12 @@ def main() -> None:
         cfg.patience = opts["patience"]
     if opts.get("time_budget") is not None:
         cfg.time_budget_s = opts["time_budget"]
+    if opts.get("max_calls") is not None:
+        cfg.max_calls = opts["max_calls"]
+    if opts.get("keep_going") is not None:
+        cfg.keep_going = opts["keep_going"]
+    if cfg.keep_going and not cfg.max_calls:
+        ap.error("--keep-going 需要同时给出 --max-calls，否则 Agent 一直没有改动时闭环停不下来")
     if opts.get("agent_cmd"):
         agent = CommandAgent(opts["agent_cmd"], run_dir)
     elif opts.get("agent") == "claude":

@@ -7,8 +7,10 @@ from .loadgen import make_prompt, run_requests
 
 def replay(port: int, cfg: Config) -> list[dict]:
     """回放不加盐的固定提示词，返回每条的词元序列和每个位置的前两名 logprob。"""
-    prompts = [make_prompt("replay", 64, i) for i in range(cfg.replay_prompts)]
-    recs, _ = run_requests(port, prompts, cfg.replay_tokens, keep_tokens=True)
+    prompts = cfg.replay_texts or [make_prompt("replay", 64, i, words=cfg.api == "openai")
+                                   for i in range(cfg.replay_prompts)]
+    recs, _ = run_requests(port, prompts, cfg.replay_tokens, keep_tokens=True, api=cfg.api_spec,
+                           timeout=cfg.request_timeout_s)
     return [{"tokens": r["tokens"], "tops": r["tops"]} for r in recs]
 
 

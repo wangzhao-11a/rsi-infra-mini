@@ -5,3 +5,6 @@ runs/*
 !runs/20261214-182553-run/
 !runs/20261214-183458-run/
 workspace-h2h/
+examples/vllm-dgx/tpl/
+examples/vllm-dgx/workspace/
+examples/vllm-dgx/runs/

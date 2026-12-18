@@ -1,0 +1,75 @@
+# 任务配置。路径都相对于本文件所在目录。
+# 和 task.toml 只差方向说明：这里只写代码位置，不写可以往哪里改。
+# 用来和带提示的方向说明对照（tools/arms.sh 的「轮换无提示」组）。tests/test_fleet.py 检查两份配置的其余部分一致。
+
+workspace = "workspace"            # 每次运行都会重建
+engine_template = "toy_engine"     # 被优化的引擎源码
+service_cmd = ["{python}", "server.py", "--port", "{port}"]
+allowed_paths = ["runtime/"]       # Agent 只能改这里
+targets = ["e2e"]                  # 目标指标：ttft / tpot / e2e
+
+# 降噪：服务单线程计算并绑核，控制器和压测客户端绑到另一组核。
+# 核号超出本机范围时自动不绑。
+service_cpus = [4, 5]
+client_cpus = [8, 9]
+
+rounds = 3                         # 一次比较的初始轮数
+max_rounds = 7                     # 证据不足时加测的上限
+aa_comparisons = 6                 # 主负载 A/A 标定的比较次数
+aa_guard_comparisons = 4           # 守卫负载 A/A 标定的比较次数
+tolerance_floor = 0.01
+time_budget_s = 1800
+
+agents = 3                         # 多 Agent 模式同时干活的 Agent 个数
+direction_patience = 3             # 一个方向连续这么多个候选没有成为最佳版就关闭
+
+[service_env]
+OPENBLAS_NUM_THREADS = "1"
+OMP_NUM_THREADS = "1"
+MKL_NUM_THREADS = "1"
+
+[[workloads]]
+name = "W0"
+desc = "主负载"
+role = "primary"
+prompt_len = 256
+max_tokens = 16
+requests = 8
+
+[[workloads]]
+name = "W1"
+desc = "短进长出"
+prompt_len = 8
+max_tokens = 48
+requests = 6
+
+[[workloads]]
+name = "W2"
+desc = "长进短出"
+prompt_len = 512
+max_tokens = 4
+requests = 6
+
+# 留出负载：任务书和判定都看不到，只在交付时测一次，检验优化是否只对见过的负载有效
+[[workloads]]
+name = "W3"
+desc = "中等长度、两路并发"
+role = "holdout"
+prompt_len = 96
+max_tokens = 24
+requests = 6
+concurrency = 2
+
+# 多 Agent 模式（python -m rsi fleet）的分工。每个开着的方向至少一个 Agent，多出来的 Agent 给
+# 每 Agent 小时提速最多的方向。玩具引擎只有一个源文件，几个方向的可改路径相同，靠任务书分工。
+[[directions]]
+name = "单层计算"
+focus = "_layer 和 _stack"
+
+[[directions]]
+name = "预填充"
+focus = "prefill"
+
+[[directions]]
+name = "解码"
+focus = "step"

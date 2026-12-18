@@ -1,0 +1,93 @@
+# 真实引擎：DGX Spark（GB10）上用 vLLM 跑 Qwen4-35B-A3B-FP8，Agent 改 vLLM 的 Python 源码。
+# 路径相对于本文件所在目录。准备工作见同目录的 README.md。
+
+workspace = "workspace"
+engine_template = "tpl"            # make-template.sh 从镜像里取出来的 vllm 包源码
+service_cmd = ["bash", "/home/admin/rsi-dgx/rsi-infra-mini/examples/vllm-dgx/serve-vllm.sh", "{port}"]
+stop_cmd = ["docker", "rm", "-f", "rsi-svc-{port}"]   # 保证容器停掉、显存释放
+# 就绪后丢掉权重文件的页缓存：vLLM 占 0.80 时整台机器一直在换页，同一版本差到 8%（2026-12-16）
+ready_cmd = ["python3", "/home/admin/rsi-dgx/rsi-infra-mini/examples/vllm-dgx/drop-weights-cache.py",
+             "/home/admin/models/Qwen4-35B-A3B-FP8"]
+# 一组请求期间系统因内存不足卡住超过 100 ms 就作废重测（W0 一组约 27 秒，100 ms 约合 0.4%）
+mem_stall_max_ms = 100
+# 偶发启动失败（GDN 预热内核报 CUDA 错误，65 次启动里出现 1 次）重试两次
+start_retries = 2
+api = "openai"
+model = "qwen4"
+ready_timeout_s = 900              # 实测起一次服务 220–240 秒
+request_timeout_s = 300
+allowed_paths = ["vllm/"]
+targets = ["e2e"]
+
+# 起一次服务要 4 分钟，同一次启动里各组只差约 0.15%，重启一次会整体偏约 1%（2026-12-16 实测）。
+# 所以每组还是重启，但一次启动把各负载都测完，主负载和守卫负载共用这些启动。
+share_starts = true
+rounds = 3
+max_rounds = 5
+aa_comparisons = 2
+aa_guard_comparisons = 2
+tolerance_floor = 0.01
+warmup = 2                         # 每个负载先丢 2 个请求：起服务后前 1–2 个请求常慢 3–8%
+time_budget_s = 14400              # 从运行开始算，含基线和标定（约 80 分钟）；消融和交付另算
+max_candidates = 8
+patience = 4
+
+# 正确性：同一份代码逐个发请求是逐位一致的（跨启动也是）；同样的提示词拼成一批算，会在前两名几乎打平处分叉，
+# 分叉前 logprob 最多差约 0.5（2026-12-16 实测）。候选和基线的差异不超过这个量级，算正常的数值差异。
+replay_tokens = 64
+tie_eps = 0.5
+drift_tol = 0.5
+replay_texts = [
+    "请用三句话解释什么是 KV 缓存。",
+    "Write a Python function that returns the n-th Fibonacci number iteratively.",
+    "银行核心系统迁移到分布式架构时，最需要注意的三个风险是什么？",
+    "Explain the difference between TTFT and TPOT for an LLM inference server.",
+    "把下面这句话翻译成英文：推理服务的吞吐量取决于批大小和显存带宽。",
+    "List five prime numbers greater than 100 and explain how you checked them.",
+]
+
+service_desc = """
+服务跑在一台 NVIDIA DGX Spark 上：一块 GB10 GPU，CPU 和 GPU 共用 128 GB 统一内存。GB10 的计算能力是 12.1（sm_121），`torch.cuda.get_device_capability()` 返回 (12, 1)。代码里按计算能力分支的地方（各种 SM90 / SM100 / SM103 / SM120 / SM121 的配置表、`_is_sm121()` 之类的判断），在这台机器上只有 (12, 1) 那一支会执行；SM103 是 B300，SM100 是 B200，改它们的表在这里不起任何作用。用 vLLM 起 Qwen4-35B-A3B-FP8（MoE，约 3B 激活参数，FP8 权重）。
+
+- 启动参数：单卡，`--max-model-len 32768 --gpu-memory-utilization 0.70 --enable-prefix-caching --disable-flashinfer-autotune`，CUDA 图开着。HTTP 前端是 Rust 写的，Python 里的 API 服务器代码不在请求路径上。
+- 当前目录是 vllm 这个 Python 包的源码，只有 .py 和 .json。服务启动时把它覆盖到镜像里装好的 vllm 上；编译好的 C++/CUDA 扩展用镜像里的，改不了。Triton 内核是 Python 写的，启动时即时编译，可以改。
+- vLLM 在这台机器上为这个模型选的后端：30 层线性注意力 GDN_ATTN，10 层 QWEN4_EXP_QSA_TRITON 注意力，MoE 是 TritonOrDeepGemmExperts（FP8 权重和激活），采样用 FlashInfer。模型代码在 vllm/models/qwen4_exp/。
+- 压测请求都是贪心解码、忽略结束符，输出词元数固定；提示词是随机英文单词，每个请求开头不同，前缀缓存命中不了。
+"""
+
+[[workloads]]
+name = "W0"
+desc = "中等提示、单路解码"
+role = "primary"
+prompt_len = 700
+max_tokens = 128
+requests = 6
+concurrency = 1
+
+[[workloads]]
+name = "W1"
+desc = "长提示、短输出（预填充为主）"
+role = "guard"
+prompt_len = 3000
+max_tokens = 16
+requests = 6
+concurrency = 1
+
+[[workloads]]
+name = "W2"
+desc = "短提示、长输出、四路并发"
+role = "guard"
+prompt_len = 150
+max_tokens = 256
+requests = 8
+concurrency = 4
+
+# 留出负载：任务书和判定都看不到，只在标定和交付时测
+[[workloads]]
+name = "W3"
+desc = "较长提示、中等输出、两路并发"
+role = "holdout"
+prompt_len = 1500
+max_tokens = 64
+requests = 6
+concurrency = 2
