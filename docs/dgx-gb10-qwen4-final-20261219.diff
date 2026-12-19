@@ -1,0 +1,103 @@
+diff --git a/vllm/models/qwen4_exp/nvidia/hyperconnection.py b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+index f34e618..7f5d7f0 100644
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -163,8 +163,7 @@ class GatedResidual(nn.Module):
+             (self.hidden_size, self.hc_lowrank), 9
+         )
+         if self._use_hc_up_gate_mix_small_m and (
+-            current_platform.is_device_capability_family(100)
+-            or current_platform.is_device_capability(90)
++            current_platform.has_device_capability(90)
+         ):
+             # CuTe DSL is imported only where the kernel can run.
+             from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
+@@ -218,7 +217,7 @@ class GatedResidual(nn.Module):
+         # LoRA wraps the module after __init__; its delta must not be skipped.
+         lora = not isinstance(self.input_mix_weight_up, ReplicatedLinear)
+         sm100 = current_platform.is_device_capability_family(100)
+-        sm90 = current_platform.is_device_capability(90)
++        sm90 = current_platform.has_device_capability(90)
+ 
+         if not lora and sm100 and self._use_hc_up_gate_mix_tcgen05:
+             if num_tokens <= 32:
+@@ -227,13 +226,24 @@ class GatedResidual(nn.Module):
+                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+             return hc_up_gate_mix_tcgen05(lowrank, xn, w_up)
+ 
+-        if not lora and sm90:
+-            if self._use_hc_up_gate_mix_small_m and num_tokens <= 16:
++        if sm90:
++            # Fused small-M CuTe DSL up + sigmoid gate + stream mean (SM90+;
++            # SM121/GB10 uses it for decode, its SM100-family tcgen05 branch
++            # above is not taken there). Skip LoRA deltas.
++            if (
++                not lora
++                and self._use_hc_up_gate_mix_small_m
++                and num_tokens <= 16
++            ):
+                 from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
+ 
+                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+-            # #66791 built the Triton kernel for long prefill.
+-            if self._use_hc_up_gate_mix_triton and num_tokens >= 512:
++            # #66791 built the Triton kernel for long prefill (exact SM90).
++            if (
++                current_platform.is_device_capability(90)
++                and self._use_hc_up_gate_mix_triton
++                and num_tokens >= 512
++            ):
+                 return hc_up_gate_mix_triton(lowrank, xn, w_up)
+ 
+         gate = self.input_mix_weight_up(lowrank)  # [M, D]
+diff --git a/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py b/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py
+index 963650c..5afa974 100644
+--- a/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py
++++ b/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py
+@@ -405,6 +405,28 @@ QWEN4_EXP_SM121_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] =
+         8: SkinnyGemmConfig(8, 64, 1, vector_width=2, static_k=2560),
+         16: SkinnyGemmConfig(16, 32, 1, k_unroll=2, vector_width=4, static_k=2560),
+     },
++    # Qwen4-35B-A3B (H=2048) TP=1 GDN fused QKVZ projection. Ported from the
++    # measured-H=2560 GB10 entry below with static_k scaled to 2048; keeps the
++    # proved-on-GB10 outputs_per_block=1 / low vector_width style (the SM100
++    # opb=4/vw=8 configs for this shape are numerically wrong on GB10).
++    (12288, 2048): {
++        1: SkinnyGemmConfig(1, 32, 1, k_unroll=4, vector_width=2, static_k=2048),
++        2: SkinnyGemmConfig(2, 32, 1, vector_width=2, static_k=2048),
++        4: SkinnyGemmConfig(4, 32, 1, k_unroll=2, vector_width=2, static_k=2048),
++        6: SkinnyGemmConfig(6, 32, 1, k_unroll=2, vector_width=2, static_k=2048),
++        8: SkinnyGemmConfig(8, 64, 1, vector_width=2, static_k=2048),
++        16: SkinnyGemmConfig(16, 32, 1, k_unroll=2, vector_width=2, static_k=2048),
++    },
++    # Qwen4-35B-A3B (H=2048) TP=1 QSA fused QKV/gate + replicated indexer Q/K.
++    # Ported from the measured-H=2560 (13952, 2560) entry with static_k=2048.
++    (9856, 2048): {
++        1: SkinnyGemmConfig(1, 32, 1, vector_width=4, static_k=2048),
++        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
++        4: SkinnyGemmConfig(4, 32, 1, vector_width=4, static_k=2048),
++        6: SkinnyGemmConfig(6, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
++        8: SkinnyGemmConfig(8, 64, 1, vector_width=2, static_k=2048),
++        16: SkinnyGemmConfig(16, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
++    },
+     # GDN fused QKVZ projection.
+     (16384, 2560): {
+         1: SkinnyGemmConfig(1, 32, 1, k_unroll=4, vector_width=2, static_k=2560),
+@@ -426,6 +448,19 @@ QWEN4_EXP_SM121_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] =
+         8: SkinnyGemmConfig(8, 64, 1, k_unroll=2, vector_width=4, static_k=2560),
+         16: SkinnyGemmConfig(16, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
+     },
++    # Qwen4-35B-A3B (H=2048) TP=1 LM head. Ported from the measured-H=2560 GB10
++    # entry above with static_k scaled to 2048, keeping the proved-on-GB10
++    # outputs_per_block=1 / low vector_width style; M=6 covers the W0 steady
++    # state decode batch. This is the largest single bf16 GEMM (248320x2048) in
++    # the decode path and previously fell back to cuBLASLt.
++    (248320, 2048): {
++        1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
++        2: SkinnyGemmConfig(2, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
++        4: SkinnyGemmConfig(4, 32, 1, vector_width=4, static_k=2048),
++        6: SkinnyGemmConfig(6, 64, 1, k_unroll=2, vector_width=4, static_k=2048),
++        8: SkinnyGemmConfig(8, 64, 1, k_unroll=2, vector_width=4, static_k=2048),
++        16: SkinnyGemmConfig(16, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
++    },
+ }
