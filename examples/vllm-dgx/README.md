@@ -142,6 +142,27 @@ Run 4 候选 1 改的 QSA 调参表只影响 0.8%/7.0%/0.8% 的 Triton QSA，这
 - 之后按 48 小时预算续跑：候选 5 `outproj-m6-m8` 证据不足（+0.0%）、候选 6 `shared-gateup` −0.8% 证据不足、
   候选 7 `shared-down` 正确性拒收（漂移 0.80）、候选 8 Agent 无改动提前闭环。最终报告（16:03）
   仍是同一最佳版，W0 端到端 −12.2%，没有新增被采纳的改动。
+
+## 2026-12-20 最佳版热点复查
+
+对 `531d592` 重新用 `prof-serve.sh` / `profile_client.py` / `analyze_profile.py` 抓了一遍
+（trace 留在 e692 的 `~/rsi-dgx/profile2/out`），对比基线，热点已经明显转移：
+
+| 热点 | 基线 W0 | 最佳版 W0 | 最佳版 W1 | 最佳版 W2 |
+|---|---|---|---|---|
+| CuteDSL skinny GEMM（out_proj / GDN qkvz / QSA qkv / lm_head） | 8.2% | **45.5%** | 21.3% | 35.0% |
+| DeepGEMM MoE grouped GEMM | 17.2% | 19.6% | 23.5% | 33.2% |
+| HyperConnection（`hc_up_gate_mix_small_m` / `hc_down_silu_fma` / `_hc_combine_norm` / `_hc_gate_mix`） | 9.0% | 16.1% | 15.3% | 9.7% |
+| 剩余走 cuBLASLt 的未量化 bf16 线性层 | 59.5% | 11.9% | 19.0% | 12.4% |
+| MoE Triton 小算子 | 3.3% | 3.6% | 7.8% | 4.2% |
+| QSA Triton | 0.8% | 0.9% | 7.4% | 0.9% |
+| GDN 注意力 | 1.4% | 1.6% | 3.7% | 3.9% |
+
+结论：两个被采纳的计划把 bf16 线性层从 59.5% 压到 11.9%（W0），现在最大块变成
+CuteDSL skinny GEMM 本身（45.5% W0），其次是 MoE DeepGEMM（19.6%）和 HyperConnection（16.1%）。
+`task.toml` 的 `service_desc` 已替换为这份当前最佳版热点，并写清剩余 cuBLAS 形状和之前失败/不足的尝试。
+下一轮优先方向：调 skinny GEMM 的 `SkinnyGemmConfig`、优化 HC 的 `hc_combine_norm` / `hc_down_silu_fma`、
+叠加之前 −0.8% 的 shared gate_up 计划并找其他小改动一起跨过 1% 阈值。
 - `task.toml` 的四个负载现在都带 SLA（只用于报告，不参与判定）。`report.md` 和 h2h 的“分位数与 goodput”
   会给出合并逐请求记录后的 p50/p95/p99，以及满足 SLA 的 goodput 和达标率；文件末尾还留了 Poisson 到达的
   守卫负载示例（`arrival = "poisson"` + `request_rate`）。

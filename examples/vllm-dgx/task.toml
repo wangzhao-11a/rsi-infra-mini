@@ -54,15 +54,15 @@ service_desc = """
 - vLLM 在这台机器上为这个模型选的后端：30 层线性注意力 GDN_ATTN，10 层 QWEN4_EXP_QSA_TRITON 注意力，MoE 是 TritonOrDeepGemmExperts（FP8 权重和激活），采样用 FlashInfer。模型代码在 vllm/models/qwen4_exp/。
 - 压测请求都是贪心解码、忽略结束符，输出词元数固定；提示词是随机英文单词，每个请求开头不同，前缀缓存命中不了。
 
-- 热点（2026-12-18 在基线版本上用 torch profiler 测的 GPU kernel 时间占比，依次是 W0 / W1 / W2）：
-  - 未量化的 bf16 线性层（`F.linear` → cuBLASLt 的 `gemvx` / `cutlass_80_wmma` / `cutlass_80_tensorop` / `nvjet_sm121` 内核）：59.5% / 42.3% / 50.0%，是最大的一块。运行时合并后的权重形状（TP=1，按代码里的 MergedColumnParallelLinear / QKVParallelLinear / ReplicatedLinear）：(12288,2048) 30 个（GDN 的 in_proj_qkvz，checkpoint 里的 in_proj_qkv 8192 + in_proj_z 4096 合并）、(64,2048) 30 个（GDN in_proj_ba，a/b 各 32 合并）、(9856,2048) 10 个（QSA 的 q/k/v 与 indexer 融合后的 qkv_proj：8192+512+512+640）、(2048,4096) 40 个（GDN out_proj 30 + QSA o_proj 10）、(8192,256) 80 个（超连接 input_mix_weight_up，每层 2 个）、(256,2048) 40 个（MoE router gate）、(1024,2048) 40 个（shared expert gate_up 合并）、(2048,512) 40 个（shared expert down）、(1,2048) 40 个（shared expert gate）、(248320,2048) 1 个（lm_head）。按合并后的形状配 plan，别按 checkpoint 里拆开的形状配。目前 `QWEN4_EXP_SM121_GEMM_PLANS`（models/qwen4_exp/nvidia/low_latency_gemm.py）里的 17 个形状键（hidden=2560 的另一变体）与本模型运行时权重匹配 0 个；通用的 `SM121_SKINNY_GEMM_PLANS`（model_executor/kernels/linear/cute_dsl/skinny_gemm_plans.py）只有 (2048,4096) 命中（40 层 out_proj/o_proj，+MTP 共 41 个权重），其余约 311 次/词元的 bf16 线性 GEMM 全部回退到 cuBLASLt。CuteDSL 内核（skinny_gemm.py、hc_down_silu.py 等）也是 Python 里即时编译的，可以改。
-  - MoE 路由专家的 FP8 grouped GEMM（DeepGEMM 的 `m_grouped_fp8_fp4_gemm_nt_contiguous` / `sm120_fp8_fp4_gemm_1d1d_impl`）：17.2% / 22.2% / 30.7%。内核在编译好的 deep_gemm 里改不了，Python 侧的调度/配置在 model_executor/layers/fused_moe/experts/deep_gemm_moe.py 和 deep_gemm_utils.py。
-  - 超连接 HyperConnection：9.0% / 11.9% / 4.7%（models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py 的 `hc_down_silu_fma`，以及 ops/hc.py 的 Triton 内核 `_hc_combine_norm_kernel`、`_hc_gate_mix_kernel` 等，可改）。
-  - 已走 skinny GEMM 的 out_proj/o_proj：8.2% / 3.9% / 6.2%（`CuteSkinnyGemm`，可改）。
-  - MoE 的 Triton 小算子（`_silu_mul_quant_fp8_packed_kernel`、`_fwd_kernel_ep_scatter_*`、`_fwd_kernel_ep_gather`、`per_token_group_quant_8bit`、`topkGating` 等）：3.3% / 7.4% / 4.1%（fused_moe/ 与 quantization/utils/fp8_utils.py）。
-  - QSA 注意力 Triton（models/qwen4_exp/nvidia/ops/qsa.py、qsa_indexer.py、qsa_prepare.py）：0.8% / 7.0% / 0.8%，主要在 W1 的预填充。
-  - GDN 注意力（qwen_gdn_linear_attn.py 的 Triton 内核 + FlashInfer C++ 的 `delta_rule_sm120`、`gdn_prefill_conv`）：1.4% / 3.5% / 2.9%。
-  - W0 主负载的时间几乎都在解码（6 个请求 × 128 词元、单路）；W1 才是预填充为主。
+- 热点（2026-12-20 在当前最佳版 `531d592` 上用 torch profiler 测的 GPU kernel 时间占比，依次是 W0 / W1 / W2）：
+  - CuteDSL skinny GEMM（`model_executor/kernels/linear/cute_dsl/skinny_gemm.py`；已覆盖 out_proj/o_proj `(2048,4096)`、GDN in_proj_qkvz `(12288,2048)`、QSA qkv_proj `(9856,2048)`、lm_head `(248320,2048)`）：45.5% / 21.3% / 35.0%，现在是最大的一块。可调这几个 plan 的 `SkinnyGemmConfig`（block_size / outputs_per_block / k_unroll / vector_width / static_k），或继续补剩余形状；改配置必须守住正确性回放（logprob 漂移 ≤ 0.5）：本机实测 `outputs_per_block=1` + 低 `vector_width` 的配置能过，SM100 表的 `opb=4/vw=8` 配置在 GB10 上漂移 0.53 被拒。
+  - MoE 路由专家的 FP8 grouped GEMM（DeepGEMM 的 `m_grouped_fp8_fp4_gemm_nt_contiguous` / `sm120_fp8_fp4_gemm_1d1d_impl`）：19.6% / 23.5% / 33.2%，内核在编译好的 deep_gemm 里改不了，Python 侧在 model_executor/layers/fused_moe/experts/deep_gemm_moe.py 和 deep_gemm_utils.py。
+  - 超连接 HyperConnection：16.1% / 15.3% / 9.7%。剩下的大头是 `hc_up_gate_mix_small_m`（CuteDSL，6.25% W0）、`hc_down_silu_fma`（CuteDSL，5.09% W0、4.25% W2）、`_hc_combine_norm_kernel`（Triton，4.62% W0、6.73% W1）和 `_hc_gate_mix_kernel`（Triton，3.27% W1）；文件在 models/qwen4_exp/nvidia/ops/cute_dsl/hc_up_gate_mix_small_m.py、hc_down_silu.py 和 ops/hc.py，都可改。
+  - 仍在走 cuBLASLt 的未量化 bf16 线性层（`gemvx` / `cutlass_80_wmma` / `cutlass_80_tensorop` / `nvjet_sm121`）：11.9% / 19.0% / 12.4%。剩余运行时合并形状：(64,2048) 30 个（GDN in_proj_ba）、(1024,2048) 40 个（shared expert gate_up）、(2048,512) 40 个（shared expert down）、(256,2048) 40 个（router）、(1,2048) 40 个（shared expert gate）；另外已覆盖形状在预填充 M>16 时仍回退 `F.linear`（W1 的 cuBLAS 大头）。已经试过：shared gate_up `(1024,2048)` plan 主负载实测 −0.8%（证据不足但正收益，可以尝试和别的小改动叠加以跨过 1% 阈值）；shared down `(2048,512)` plan 正确性漂移 0.80 被拒；out_proj 的 M=6/8 配置实测无收益。
+  - MoE 的 Triton 小算子（`_silu_mul_quant_fp8_packed_kernel`、`_fwd_kernel_ep_scatter_*`、`_fwd_kernel_ep_gather`、`per_token_group_quant_8bit`、`topkGating` 等）：3.6% / 7.8% / 4.2%（fused_moe/ 与 quantization/utils/fp8_utils.py）。
+  - QSA 注意力 Triton（models/qwen4_exp/nvidia/ops/qsa.py、qsa_indexer.py、qsa_prepare.py）：0.9% / 7.4% / 0.9%，主要在 W1 的预填充。
+  - GDN 注意力（qwen_gdn_linear_attn.py 的 Triton 内核 + FlashInfer C++ 的 `delta_rule_sm120`、`gdn_prefill_conv`）：1.6% / 3.7% / 3.9%（W2 的 `fused_recurrent_gated_delta_rule_packed_decode_kernel` 单独占 3.50%）。
+  - W0 主负载的时间几乎都在解码；多个各自小于 1% 的独立小改动可以叠加（证据不足的候选会留在工作区上供下一轮继续改）。
 """
 
 [[workloads]]
