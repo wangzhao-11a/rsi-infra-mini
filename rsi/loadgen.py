@@ -110,24 +110,39 @@ async def _request(session, url, prompt, max_tokens, keep_tokens, api=None):
     return rec
 
 
-async def _run(port, prompts, max_tokens, concurrency, warmup, keep_tokens, api, timeout):
+async def _run(port, prompts, max_tokens, concurrency, warmup, keep_tokens, api, timeout,
+               arrival="constant", request_rate=None):
+    if arrival == "poisson" and not request_rate:
+        raise ValueError("poisson arrival requires request_rate")
     url = f"http://127.0.0.1:{port}/v1/completions"
     sem = asyncio.Semaphore(concurrency)
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
         for p in warmup:
             await _request(session, url, p, max_tokens, False, api)
 
-        async def one(p):
+        async def one(p, delay):
+            # 到达节拍和并发上限分开：先按 Poisson 的时刻表等待，再抢并发名额。
+            if delay > 0:
+                await asyncio.sleep(delay)
             async with sem:
                 return await _request(session, url, p, max_tokens, keep_tokens, api)
 
         t0 = perf_counter()
-        recs = await asyncio.gather(*(one(p) for p in prompts))
+        rng = random.Random(20261219)
+        target = 0.0
+        jobs = []
+        for p in prompts:
+            delay = 0.0
+            if arrival == "poisson":
+                target += rng.expovariate(request_rate)
+                delay = max(0.0, target - (perf_counter() - t0))
+            jobs.append(one(p, delay))
+        recs = await asyncio.gather(*jobs)
         return list(recs), perf_counter() - t0
 
 
 def run_requests(port, prompts, max_tokens, concurrency=1, warmup=(), keep_tokens=False, api=None,
-                 timeout=REQUEST_TIMEOUT_S):
+                 timeout=REQUEST_TIMEOUT_S, arrival="constant", request_rate=None):
     """返回（逐请求记录, 墙钟秒数）。预热请求不计入记录。api 为 None 是玩具引擎的格式，
     否则是 OpenAI 兼容接口，{"model": 请求里的模型名}。
 
@@ -135,6 +150,7 @@ def run_requests(port, prompts, max_tokens, concurrency=1, warmup=(), keep_token
     由裁判按"拒收"处理，不能让它把裁判自己带崩。
     """
     try:
-        return asyncio.run(_run(port, prompts, max_tokens, concurrency, list(warmup), keep_tokens, api, timeout))
+        return asyncio.run(_run(port, prompts, max_tokens, concurrency, list(warmup), keep_tokens, api, timeout,
+                                arrival, request_rate))
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, LookupError, TypeError) as ex:
         raise InvalidMeasurement(f"请求失败：{type(ex).__name__} {ex}".strip()) from None

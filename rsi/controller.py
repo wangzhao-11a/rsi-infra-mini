@@ -13,7 +13,7 @@ from . import brief, repo, report
 from .agents import AgentError
 from .config import Config
 from .correctness import check, replay
-from .measure import Bench, InvalidMeasurement
+from .measure import Bench, InvalidMeasurement, pool_rounds
 from .service import Service, ServiceError, pin
 from .stats import METRICS, CI, cis_from_rounds, judge, noise_from_aa, tolerance
 
@@ -401,6 +401,8 @@ class Controller:
                     "verdict": judge(cis, self.tol(wl.name, len(rounds)), self.cfg.targets),
                     "before": {k: mean(r["a"][k] for r in rounds) for k in (*METRICS, "tps")},
                     "after": {k: mean(r["b"][k] for r in rounds) for k in (*METRICS, "tps")},
+                    "before_extra": pool_rounds(rounds, "a", wl),
+                    "after_extra": pool_rounds(rounds, "b", wl),
                 }
             (self.run_dir / "final.diff").write_text(
                 repo.diff_text(self.repo, self.baseline, self.best), encoding="utf-8")

@@ -18,6 +18,20 @@ class Workload(BaseModel):
     max_tokens: int = Field(gt=1)
     requests: int = Field(default=8, gt=0)
     concurrency: int = Field(default=1, gt=0)
+    # 可选的 SLA：设置后报告额外统计 goodput（同时满足 TTFT/TPOT[/E2E] 门槛的请求比例和词元吞吐）。
+    # 不参与判定，只用来发现“平均变快、但部分请求超过门槛”的退化。
+    ttft_sla_ms: float | None = Field(default=None, gt=0)
+    tpot_sla_ms: float | None = Field(default=None, gt=0)
+    e2e_sla_ms: float | None = Field(default=None, gt=0)
+    # 到达模式：constant 沿用原来的并发上限；poisson 按指数分布到达，request_rate 是平均请求/秒。
+    arrival: Literal["constant", "poisson"] = "constant"
+    request_rate: float | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def _poisson_needs_rate(self):
+        if self.arrival == "poisson" and self.request_rate is None:
+            raise ValueError(f"负载 {self.name} 使用 poisson 到达时必须设置 request_rate")
+        return self
 
 
 class Direction(BaseModel):

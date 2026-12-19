@@ -481,3 +481,61 @@ def test_service_start_is_retried_after_a_flaky_failure(tmp_path):
     with Service(server, tmp_path, tmp_path / "b.log", 20, {"服务启动": 0.0}, retries=1) as svc:
         assert svc.port and flag.exists()
     assert "第 1 次启动失败，重试" in (tmp_path / "b.log").read_text(encoding="utf-8")
+
+
+def test_metric_summary_percentiles_and_goodput():
+    from rsi.config import Workload
+    from rsi.measure import metric_summary, pool_rounds
+    wl = Workload(name="W0", prompt_len=100, max_tokens=2, requests=2,
+                  ttft_sla_ms=50, tpot_sla_ms=5, e2e_sla_ms=100)
+    recs = [
+        {"ttft": 0.010, "tpot": 0.001, "e2e": 0.050, "n_out": 10},
+        {"ttft": 0.100, "tpot": 0.010, "e2e": 0.500, "n_out": 20},
+    ]
+    out = metric_summary(recs, wl, 1.0)
+    assert out["p50_e2e"] == pytest.approx(0.275)
+    assert out["p95_e2e"] == pytest.approx(0.4775)
+    assert out["p99_e2e"] == pytest.approx(0.4955)
+    assert out["good_n"] == 1
+    assert out["good_frac"] == pytest.approx(0.5)
+    assert out["goodput"] == pytest.approx(10.0)  # 只有第一个请求满足全部三条 SLA
+
+    rounds = [
+        {"a": {"recs": [recs[0]], "wall_s": 1.0}},
+        {"a": {"recs": [recs[1]], "wall_s": 1.0}},
+    ]
+    pooled = pool_rounds(rounds, "a", wl)
+    assert pooled["n"] == 2 and pooled["wall_s"] == 2.0
+    assert pooled["goodput"] == pytest.approx(5.0)
+
+
+def test_metric_summary_without_sla_counts_every_request_as_good():
+    from rsi.config import Workload
+    from rsi.measure import metric_summary
+    wl = Workload(name="W0", prompt_len=100, max_tokens=2)
+    recs = [{"ttft": 0.1, "tpot": 0.01, "e2e": 0.5, "n_out": 8}]
+    out = metric_summary(recs, wl, 2.0)
+    assert out["good_n"] == 1 and out["good_frac"] == 1.0
+    assert out["goodput"] == pytest.approx(4.0)
+
+
+def test_poisson_arrival_paces_requests(monkeypatch):
+    from rsi import loadgen
+
+    async def fake_request(session, url, prompt, max_tokens, keep_tokens, api=None):
+        return {"ttft": 0.0, "tpot": 0.0, "e2e": 0.0, "n_out": 1, "usage_out": 1}
+
+    monkeypatch.setattr(loadgen, "_request", fake_request)
+    monkeypatch.setattr(loadgen.random.Random, "expovariate", lambda self, rate: 0.01)
+    recs, wall = loadgen.run_requests(1, ["a", "b", "c"], 1, concurrency=1,
+                                      arrival="poisson", request_rate=100)
+    assert len(recs) == 3
+    assert wall >= 0.02
+    with pytest.raises(loadgen.InvalidMeasurement, match="request_rate"):
+        loadgen.run_requests(1, ["a"], 1, arrival="poisson")
+
+
+def test_poisson_workload_requires_request_rate():
+    from rsi.config import Workload
+    with pytest.raises(ValueError, match="request_rate"):
+        Workload(name="W0", prompt_len=10, max_tokens=2, arrival="poisson")

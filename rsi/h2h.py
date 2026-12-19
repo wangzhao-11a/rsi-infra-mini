@@ -20,7 +20,7 @@ from scipy import stats as sps
 
 from . import repo
 from .config import Config, load
-from .measure import Bench
+from .measure import Bench, metric_summary
 from .service import pin
 from .stats import METRICS, cis_from_rounds
 
@@ -160,6 +160,22 @@ def run(root: Path, run_dir: Path, runs: list[Path], labels: list[str], rounds: 
         L.append(f"| {lab} | " + " | ".join("交付的是基线" if same else fmt(t_interval(logs(lab, w.name))) for w in wls) + " |")
     dup = len(runs) - (len(versions) - 1)
     L += ["", f"区间只反映这 {rounds} 轮测量的波动。" + (f"有 {dup} 次运行交付的源码和别的运行完全相同。" if dup > 0 else ""), ""]
+
+    L += ["## 2.1　分位数与 goodput", "",
+          "分位数把各轮的逐请求记录合并后计算；goodput 只统计满足任务里 SLA 的请求，"
+          "括号里是达标请求占比。没有配置 SLA 时全部请求都计为达标。", "",
+          "| 运行 | 负载 | p50（ms） | p95（ms） | p99（ms） | goodput（达标率） |",
+          "|---|---|---|---|---|---|"]
+    for lab in labels:
+        v = rep[commits[labels.index(lab)]]
+        for w in wls:
+            recs = [r for g in data[w.name][v] for r in g.get("recs", [])]
+            wall_s = sum(g.get("wall_s", 0.0) for g in data[w.name][v])
+            s = metric_summary(recs, w, wall_s)
+            L.append(f"| {lab} | {w.name}（{ROLE[w.role]}） | {s['p50_e2e'] * 1000:.2f} | "
+                     f"{s['p95_e2e'] * 1000:.2f} | {s['p99_e2e'] * 1000:.2f} | "
+                     f"{s['goodput']:.1f}（{s['good_frac'] * 100:.1f}%） |")
+    L.append("")
 
     L += ["## 3　按组汇总", "",
           "提速取各次运行的几何平均；括号里是各次运行里最差和最好的一次，看结果稳不稳。", "",

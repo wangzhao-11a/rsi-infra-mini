@@ -73,6 +73,10 @@ prompt_len = 700
 max_tokens = 128
 requests = 6
 concurrency = 1
+# 以下 SLA 只用于 goodput 报告，不参与采纳判定；按 2026-12-19 基线量级设置
+ttft_sla_ms = 250
+tpot_sla_ms = 35
+e2e_sla_ms = 4500
 
 [[workloads]]
 name = "W1"
@@ -82,6 +86,9 @@ prompt_len = 3000
 max_tokens = 16
 requests = 6
 concurrency = 1
+ttft_sla_ms = 700
+tpot_sla_ms = 35
+e2e_sla_ms = 1200
 
 [[workloads]]
 name = "W2"
@@ -91,6 +98,9 @@ prompt_len = 150
 max_tokens = 256
 requests = 8
 concurrency = 4
+ttft_sla_ms = 300
+tpot_sla_ms = 45
+e2e_sla_ms = 11000
 
 # 留出负载：任务书和判定都看不到，只在标定和交付时测
 [[workloads]]
@@ -101,3 +111,18 @@ prompt_len = 1500
 max_tokens = 64
 requests = 6
 concurrency = 2
+ttft_sla_ms = 600
+tpot_sla_ms = 38
+e2e_sla_ms = 2900
+
+# 如需真实到达节奏，可额外加一个 Poisson 守卫负载（默认不启用）：
+# [[workloads]]
+# name = "W4"
+# desc = "Poisson 到达的真实流量守卫"
+# role = "guard"
+# prompt_len = 700
+# max_tokens = 128
+# requests = 16
+# concurrency = 8
+# arrival = "poisson"
+# request_rate = 2.0

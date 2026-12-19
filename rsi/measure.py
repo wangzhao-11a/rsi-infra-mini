@@ -28,6 +28,40 @@ def mem_stall_us() -> int | None:
     return None
 
 
+def metric_summary(recs: list[dict], wl: Workload, wall_s: float) -> dict:
+    """逐请求的分位数和 goodput。
+
+    goodput 只统计同时满足 wl 里已设置的 TTFT/TPOT/E2E SLA 的请求；没有设置 SLA 时全部请求都算达标，
+    因此 goodput 等于总输出吞吐。它不参与 judge 的判定，只作为报告里的补充证据。
+    """
+    out = {"n": len(recs), "wall_s": wall_s}
+    for m in ("ttft", "tpot", "e2e"):
+        vals = np.asarray([r[m] for r in recs], dtype=float)
+        for q in (50, 95, 99):
+            out[f"p{q}_{m}"] = float(np.percentile(vals, q)) if len(vals) else None
+    good = []
+    for r in recs:
+        ok = True
+        for m in ("ttft", "tpot", "e2e"):
+            sla = getattr(wl, f"{m}_sla_ms", None)
+            if sla is not None and r[m] * 1000 > sla:
+                ok = False
+                break
+        good.append(ok)
+    good_n = sum(good)
+    out["good_n"] = good_n
+    out["good_frac"] = good_n / len(recs) if recs else 0.0
+    out["goodput"] = (sum(r["n_out"] for r, ok in zip(recs, good) if ok) / wall_s) if wall_s > 0 else 0.0
+    return out
+
+
+def pool_rounds(rounds: list[dict], side: str, wl: Workload) -> dict:
+    """把多轮同一边的逐请求记录合并，计算真实分位数，而不是先取每轮均值再取分位数。"""
+    recs = [r for g in rounds for r in g[side].get("recs", [])]
+    wall_s = sum(g[side].get("wall_s", 0.0) for g in rounds)
+    return metric_summary(recs, wl, wall_s)
+
+
 class Bench:
     def __init__(self, cfg: Config, repo_dir: Path, wt_root: Path, run_dir: Path, clock: dict):
         self.cfg, self.repo, self.wt_root, self.run_dir, self.clock = cfg, repo_dir, wt_root, run_dir, clock
@@ -52,8 +86,9 @@ class Bench:
                 for i in range(self.cfg.warmup)]
         t0 = perf_counter()
         try:
+            extra = {} if wl.arrival == "constant" else {"arrival": wl.arrival, "request_rate": wl.request_rate}
             return run_requests(svc.port, prompts, wl.max_tokens, wl.concurrency, warm,
-                                api=self.cfg.api_spec, timeout=self.cfg.request_timeout_s)
+                                api=self.cfg.api_spec, timeout=self.cfg.request_timeout_s, **extra)
         finally:
             self.clock["压测"] += perf_counter() - t0
 
@@ -90,6 +125,8 @@ class Bench:
             "e2e": float(np.mean([r["e2e"] for r in recs])),
             "p99_e2e": float(np.percentile([r["e2e"] for r in recs], 99)),
             "tps": sum(r["n_out"] for r in recs) / wall,
+            "wall_s": wall,
+            "recs": recs,
             "n": len(recs),
         }
 

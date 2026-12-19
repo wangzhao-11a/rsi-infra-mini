@@ -113,6 +113,35 @@ def write(ctl) -> Path:
             rows.append([name, "吞吐（词元/秒）", f"{f['before']['tps']:.0f}", f"{f['after']['tps']:.0f}",
                          _pct(f["after"]["tps"] / f["before"]["tps"]), "—"])
         L += _table(["负载", "指标", "基线（ms）", "最佳版（ms）", "变化", "95% 区间"], rows)
+        L += ["### 2.1　分位数与 goodput", "",
+              "分位数把多轮里的逐请求记录合并后计算，不是各轮均值的分位数。goodput 不参与判定，"
+              "用来补充检查平均提速是否以一部分请求超过 SLA 为代价。", ""]
+        qrows = []
+        for wl in cfg.workloads:
+            f = ctl.final[wl.name]
+            for m in METRICS:
+                qrows.append([wl.name + ROLE[wl.role], LABEL[m],
+                              _ms(f["before_extra"][f"p50_{m}"]), _ms(f["after_extra"][f"p50_{m}"]),
+                              _ms(f["before_extra"][f"p95_{m}"]), _ms(f["after_extra"][f"p95_{m}"]),
+                              _ms(f["before_extra"][f"p99_{m}"]), _ms(f["after_extra"][f"p99_{m}"])])
+        L += _table(["负载", "指标", "基线 p50", "最佳版 p50", "基线 p95", "最佳版 p95",
+                     "基线 p99", "最佳版 p99"], qrows)
+        sla_wls = [w for w in cfg.workloads
+                   if any(getattr(w, f"{m}_sla_ms", None) is not None for m in METRICS)]
+        if sla_wls:
+            grows = []
+            for wl in sla_wls:
+                f = ctl.final[wl.name]
+                sla = "、".join(f"{LABEL[m]}≤{getattr(wl, f'{m}_sla_ms'):g}ms" for m in METRICS
+                                if getattr(wl, f"{m}_sla_ms", None) is not None)
+                grows.append([wl.name + ROLE[wl.role], sla,
+                              f"{f['before_extra']['goodput']:.1f}（{f['before_extra']['good_frac'] * 100:.1f}%）",
+                              f"{f['after_extra']['goodput']:.1f}（{f['after_extra']['good_frac'] * 100:.1f}%）",
+                              f"{f['after_extra']['goodput'] / f['before_extra']['goodput']:.3f}"
+                              if f["before_extra"]["goodput"] else "—"])
+            L += ["goodput = 满足 SLA 的请求的输出词元吞吐（tok/s），括号里是达标请求占比。", ""]
+            L += _table(["负载", "SLA", "基线 goodput（达标率）", "最佳版 goodput（达标率）", "比值"], grows)
+        L.append("")
         held = [w for w in cfg.workloads if w.role == "holdout"]
         if held:
             L += ["留出负载在闭环里没有出现过：任务书不写它，判定不用它，这里是第一次测。"

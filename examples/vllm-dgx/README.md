@@ -142,3 +142,6 @@ Run 4 候选 1 改的 QSA 调参表只影响 0.8%/7.0%/0.8% 的 Triton QSA，这
 - 之后按 48 小时预算续跑：候选 5 `outproj-m6-m8` 证据不足（+0.0%）、候选 6 `shared-gateup` −0.8% 证据不足、
   候选 7 `shared-down` 正确性拒收（漂移 0.80）、候选 8 Agent 无改动提前闭环。最终报告（16:03）
   仍是同一最佳版，W0 端到端 −12.2%，没有新增被采纳的改动。
+- `task.toml` 的四个负载现在都带 SLA（只用于报告，不参与判定）。`report.md` 和 h2h 的“分位数与 goodput”
+  会给出合并逐请求记录后的 p50/p95/p99，以及满足 SLA 的 goodput 和达标率；文件末尾还留了 Poisson 到达的
+  守卫负载示例（`arrival = "poisson"` + `request_rate`）。
