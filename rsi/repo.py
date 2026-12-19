@@ -134,7 +134,12 @@ def apply_patch(repo: Path, text: str) -> None:
     patch = text.replace("\r\n", "\n").rstrip("\n") + "\n"
     r = _run(["git", "-c", "core.autocrlf=false", "apply", "-"], repo, input=patch.encode("utf-8"), capture_output=True)
     if r.returncode:
-        raise RuntimeError(f"git apply 失败：{r.stderr.decode('utf-8', 'replace').strip()}")
+        # 某些环境的 git apply 对完整 unified diff 也会报“补丁损坏”，而 patch(1) 能正常应用；
+        # 先用 patch 再失败时才把两个错误都报出来，避免把可复现的最佳版误报成不可重建。
+        p = _run(["patch", "-p1", "-s"], repo, input=patch.encode("utf-8"), capture_output=True)
+        if p.returncode:
+            raise RuntimeError(f"git apply 失败：{r.stderr.decode('utf-8', 'replace').strip()}；"
+                               f"patch 也失败：{p.stderr.decode('utf-8', 'replace').strip()}")
 
 
 def add_worktree(repo: Path, path: Path, commit: str) -> Path:
