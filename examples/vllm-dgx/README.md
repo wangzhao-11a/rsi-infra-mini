@@ -189,3 +189,31 @@ CuteDSL skinny GEMM 本身（45.5% W0），其次是 MoE DeepGEMM（19.6%）和 
 - **P0 / P0clean**（小 BF16 GEMV / `_PREFETCH_TILES 2→4` + `hc` 标量 `inj` + `hc_down_silu` `split_k=2`）：均因 `L1` 回放出现 1 条实质分叉被拒收，未进入最佳版。
 - 完整报告与差异已归档至 [`docs/dgx-gb10-qwen4-op-opt-report-20261221.md`](../../docs/dgx-gb10-qwen4-op-opt-report-20261221.md) 和 [`docs/dgx-gb10-qwen4-op-opt-final-20261221.diff`](../../docs/dgx-gb10-qwen4-op-opt-final-20261221.diff)。
 - 部署、单测与完整闭环复现见使用文档 [`docs/dgx-gb10-op-opt-usage.md`](../../docs/dgx-gb10-op-opt-usage.md)。
+
+### 2026-12-21 `P1 + P2v2` 最佳版热点复查（`profile3`）
+
+在 `spark-e692` 上对 `abe52d4`（`531d592 + P1 + P2v2`）重跑 `prof/prof-serve.sh` + `profile_client.py` + `analyze_profile.py`
+（trace 与汇总留在 `~/rsi-dgx/profile3/`，日志确认 `rsi: 覆盖了 5 个文件`、零推理期 `jit_monitor` 告警）。
+GPU kernel 总时间：W0 `25974.9 → 22756.0 ms`（`−12.4%`）、W1 `6828.2 → 6452.0 ms`（`−5.5%`）、W2 `23459.1 → 22797.3 ms`（`−2.8%`）。
+
+| 热点 | `531d592` W0 | `P1+P2v2` W0（ms / %） | `P1+P2v2` W1（ms / %） | `P1+P2v2` W2（ms / %） |
+|---|---|---|---|---|
+| CuteDSL skinny GEMM（非 `lm_head` 为主） | 45.51% (11821.1 ms) | **38.04%** (8655.7 ms) | 15.90% (1026.1 ms) | 26.96% (6147.1 ms) |
+| cuBLASLt / 回退 BF16 GEMM（`gemvx` / `cutlass_80` / `nvjet` / `splitKreduce`） | 11.85% (3078.4 ms) | **17.59%** (4003.7 ms) | **22.12%** (1427.2 ms) | 12.66% (2887.3 ms) |
+| HyperConnection（`hc_up_gate_mix_small_m` / `hc_down_silu_fma` / `_hc_combine_norm` / `_hc_gate_mix`） | 16.11% (4184.2 ms) | **16.98%** (3863.7 ms) | 15.62% (1008.1 ms) | 9.97% (2272.7 ms) |
+| `P1` GB10 低 M 融合 FP8 MoE（Triton） | 0.00% (0.0 ms) | **15.71%** (3575.1 ms) | 6.63% (427.9 ms) | 0.00% (0.0 ms) |
+| DeepGEMM MoE grouped GEMM | 19.59% (5089.0 ms) | 2.49% (566.3 ms) | 16.77% (1082.1 ms) | **35.54%** (8102.1 ms) |
+| `P2v2` 两阶段 `lm_head`（Triton） | 0.00% (0.0 ms) | 3.76% (855.6 ms) | 1.79% (115.6 ms) | 4.88% (1111.4 ms) |
+| MoE Triton 胶水小算子 | 3.20% (831.4 ms) | 1.62% (369.5 ms) | 7.01% (452.5 ms) | 3.79% (863.3 ms) |
+| GDN 注意力 | 1.40% (364.4 ms) | 1.59% (361.6 ms) | 2.95% (190.1 ms) | 3.84% (874.9 ms) |
+| QSA Triton | 0.89% (232.2 ms) | 0.91% (207.2 ms) | 7.86% (507.2 ms) | 0.90% (204.1 ms) |
+| 其他（norm / rope / act_and_mul 等） | 1.44% (374.3 ms) | 1.31% (297.8 ms) | 3.34% (215.4 ms) | 1.47% (334.3 ms) |
+
+关键发现与下一轮优先级：
+- `P2v2` 把 `lm_head`（768 次解码调用）从 `~4.46 s`（含少量 prefill skinny GEMM）压到 **`855.6 ms`**（`~1.11 ms`/次）；`P1` 把 W0 解码 DeepGEMM（`4.49 s`）清零，仅剩 prefill 240 次（`566.3 ms`）。
+- **异常值得查**：调用次数完全相同（`84060`、`30480`、`31242`）的未改动 `gemvx` 在 `profile3` 中 W0 反而多了 **`+925.2 ms`**（其中 `30480` 次的 `float/float/float` `gemvx` 从 `126.9 ms` 涨到 `675.4 ms`，`84060` 次 `bf16` `gemvx` 从 `1226.0 ms` 涨到 `1678.5 ms`），同时 `splitKreduce` 降了 `−145.0 ms`；可能与 `P1` 后的 L2/内存状态或共享专家/router 调度有关。
+- **下一轮四大高杠杆方向**：
+  1. 非 `lm_head` 的 CuteDSL skinny GEMM（W0 **38.04% / 8.66 s**，单 `22860` 次 `219.3 us` 占 22.03%，`30480` 次 `75.4 us` 占 10.10%）：排查并定制 `SkinnyGemmConfig` 或融合量化/量化存储。
+  2. 回退 cuBLASLt 的剩余小 BF16 `gemvx`（W0 **17.59% / 4.00 s**）：查清为何 `P1` 后 `gemvx` 变慢 `+925 ms`，以及把 `(64,2048)` / `(1024,2048)` / `(256,2048)` / `(1,2048)` 逐个独立验证（避开 `P0` 混改导致的回放分叉）。
+  3. HyperConnection（W0 **16.98% / 3.86 s**）：`hc_up_gate_mix_small_m`（6.63%）、`hc_down_silu_fma`（5.48%）、`_hc_combine_norm_kernel`（4.70%）。
+  4. `P1` MoE 扩展至 **`M <= 4`** 或优化 W0 的 `_gb10_fp8_moe_w1_silu_kernel`（10.70%）/ W2 的 DeepGEMM（**35.54% / 8.10 s**）。
