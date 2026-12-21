@@ -2,6 +2,11 @@
 
 本文说明如何在 NVIDIA DGX Spark（GB10，`sm_121`）上部署、验证和复现 `Qwen4-35B-A3B-FP8` 的算子级推理优化补丁（`531d592 + P1 + P2v2`），以及如何使用 `rsi-infra-mini` 复跑完整闭环、续跑新候选或做头对头对比。
 
+| 平台 | 状态 | 说明 |
+|---|---|---|
+| NVIDIA DGX Spark（GB10 / `sm_121`） | ✅ 已验证 | `vllm/vllm-openai:qwen4` + `Qwen4-35B-A3B-FP8`（W0 端到端 −17.5% vs `531d592`，累计 −27.5% vs 原始 vLLM） |
+| 昇腾 Ascend 910B | 🟡 验证中 | CANN / `vllm-ascend` 算子级优化适配与实机验收进行中，暂未合入本补丁 |
+
 ---
 
 ## 1. 概述与架构说明
@@ -62,6 +67,7 @@
 - **Docker 镜像**：`vllm/vllm-openai:qwen4`（Python 3.14、PyTorch 2.14+cu132、Triton 3.8）。
 - **模型权重**：`/home/admin/models/Qwen4-35B-A3B-FP8`（可通过环境变量 `RSI_MODELS` 覆盖模型根目录）。
 - **单 GPU 容器约束**：GB10 为 121 GiB 统一内存，**禁止同时运行两个 GPU 容器**（包括同时跑独立单测和 `vllm serve`）。启动前用 `docker ps` 确认无占用显存的容器。
+- **昇腾 910B（🟡 验证中）**：CANN / `vllm-ascend` 路径仍在验证中；当前文档中的补丁与命令仅适用于 DGX Spark（GB10 / `sm_121`）。
 
 ---
 
