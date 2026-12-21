@@ -188,3 +188,4 @@ CuteDSL skinny GEMM 本身（45.5% W0），其次是 MoE DeepGEMM（19.6%）和 
   `L1` 回放 `real=0, max_drift=0.320`；W0 再 −10.1%；W2 TTFT 从未预热时的 `1.70×` 降至 `0.96×`；消融去掉后 **+11.9%（+10.7% ~ +13.0%，有独立贡献）**。
 - **P0 / P0clean**（小 BF16 GEMV / `_PREFETCH_TILES 2→4` + `hc` 标量 `inj` + `hc_down_silu` `split_k=2`）：均因 `L1` 回放出现 1 条实质分叉被拒收，未进入最佳版。
 - 完整报告与差异已归档至 [`docs/dgx-gb10-qwen4-op-opt-report-20261221.md`](../../docs/dgx-gb10-qwen4-op-opt-report-20261221.md) 和 [`docs/dgx-gb10-qwen4-op-opt-final-20261221.diff`](../../docs/dgx-gb10-qwen4-op-opt-final-20261221.diff)。
+- 部署、单测与完整闭环复现见使用文档 [`docs/dgx-gb10-op-opt-usage.md`](../../docs/dgx-gb10-op-opt-usage.md)。
