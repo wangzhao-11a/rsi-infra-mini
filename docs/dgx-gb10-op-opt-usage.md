@@ -4,7 +4,7 @@
 
 | 平台 | 状态 | 说明 |
 |---|---|---|
-| NVIDIA DGX Spark（GB10 / `sm_121`） | ✅ 已验证 | `vllm/vllm-openai:qwen4` + `Qwen4-35B-A3B-FP8`（W0 端到端 −17.5% vs `531d592`，累计 −27.5% vs 原始 vLLM） |
+| NVIDIA DGX Spark（GB10 / `sm_121`） | ✅ 已验证 | `vllm/vllm-openai:qwen4` + `Qwen4-35B-A3B-FP8`（`P1+P2v2+P3`：W0 端到端 −18.6% vs `531d592`，累计 −28.5% vs 原始 vLLM；`22.89 ms/tok`） |
 | 昇腾 Ascend 910B | 🟡 验证中 | CANN / `vllm-ascend` 算子级优化适配与实机验收进行中，暂未合入本补丁 |
 
 ---
@@ -24,7 +24,13 @@
 1. **基线加速补丁** [`docs/dgx-gb10-qwen4-final-20261219.diff`](dgx-gb10-qwen4-final-20261219.diff)（提交 `531d592e72bd`）
    - `vllm/models/qwen4_exp/nvidia/low_latency_gemm.py`：为 `QWEN4_EXP_SM121_GEMM_PLANS` 补充 `H=2048` 实际运行时形状 `(12288, 2048)`（GDN `in_proj_qkvz`）、`(9856, 2048)`（QSA `qkv_proj`）、`(248320, 2048)`（`lm_head`），采用 GB10 上已验证稳定的 `outputs_per_block=1` + 低 `vector_width` 配置。
    - `vllm/models/qwen4_exp/nvidia/hyperconnection.py`：放宽 `GatedResidual` 小 M 分支条件，使 SM121/GB10（`(12, 1)`）命中 `hc_up_gate_mix_small_m`（长预填充 Triton 分支仍限定精确 SM90）。
-2. **算子优化补丁（增量叠加在 `20261219.diff` 之上）** [`docs/dgx-gb10-qwen4-op-opt-final-20261221.diff`](dgx-gb10-qwen4-op-opt-final-20261221.diff)（最佳提交 `abe52d407600`）
+2. **算子优化补丁（增量叠加在 `20261219.diff` 之上）**
+   - 第一轮（`P1 + P2v2`，提交 `abe52d407600`）：[`docs/dgx-gb10-qwen4-op-opt-final-20261221.diff`](dgx-gb10-qwen4-op-opt-final-20261221.diff)
+   - **最新推荐：第二轮（`P1 + P2v2 + P3`，提交 `1269afc2a4cd`）**：[`docs/dgx-gb10-qwen4-op-opt-r2-final-20261222.diff`](dgx-gb10-qwen4-op-opt-r2-final-20261222.diff)（完整报告 [`docs/dgx-gb10-qwen4-op-opt-r2-report-20261222.md`](dgx-gb10-qwen4-op-opt-r2-report-20261222.md)）
+   - 在 `P1 + P2v2` 基础上新增 **`P3`**：
+     - `vllm/models/qwen4_exp/nvidia/ops/gb10_tiny_bf16_gemv.py`（新增）：FP32 累加微型 Triton BF16 GEMV（`shared_expert_gate (1,2048)` + `GDN in_proj_ba (64,2048)`，`M <= 8`，加载期预热 `M ∈ {1,2,3,4,6,8}`）。
+     - `vllm/models/qwen4_exp/nvidia/low_latency_gemm.py`：补充 `shared_expert gate_up_proj (1024,2048)` 的 SM121 `CuteSkinnyGemm` plan（`opb=1, vw=2`，`M ∈ {1,2,4,6,8}`）。
+   - 最新 r2 补丁叠加 `20261219.diff` 后共涉及 **6 个唯一文件**：`hyperconnection.py`、`low_latency_gemm.py`、`deep_gemm_moe.py`、`gb10_small_m_fp8_moe.py`、`two_stage_lm_head.py`、`gb10_tiny_bf16_gemv.py`。
    - **P1 低 M 融合 FP8 MoE**：
      - `vllm/model_executor/layers/fused_moe/experts/deep_gemm_moe.py`
      - `vllm/model_executor/layers/fused_moe/experts/gb10_small_m_fp8_moe.py`（新增）
@@ -92,8 +98,8 @@ cd "$WORK"
 git apply --check "$REPO/docs/dgx-gb10-qwen4-final-20261219.diff"
 git apply "$REPO/docs/dgx-gb10-qwen4-final-20261219.diff"
 
-git apply --check "$REPO/docs/dgx-gb10-qwen4-op-opt-final-20261221.diff"
-git apply "$REPO/docs/dgx-gb10-qwen4-op-opt-final-20261221.diff"
+git apply --check "$REPO/docs/dgx-gb10-qwen4-op-opt-r2-final-20261222.diff"
+git apply "$REPO/docs/dgx-gb10-qwen4-op-opt-r2-final-20261222.diff"
 ```
 
 > **提示**：`docs/dgx-gb10-qwen4-final-20261219.diff` 文件末尾没有换行符（`(no newline at end of file)`），使用 GNU `patch -p1` 可能会在 hunk #2 报错；请统一使用 `git apply`。
@@ -126,7 +132,7 @@ python3 "$REPO/examples/vllm-dgx/drop-weights-cache.py" /home/admin/models/Qwen4
 ### 3.3 检查覆盖文件与冒烟测试
 
 ```bash
-# 1. 应看到 "rsi: 覆盖了 5 个文件" 且无推理期 JIT 告警
+# 1. 应看到 "rsi: 覆盖了 6 个文件" 且无推理期 JIT 告警（若用第一轮 20261221.diff 则为 5 个文件）
 grep -E "rsi: 覆盖了|jit_monitor" ~/vllm-qwen4-opt.log
 
 # 2. 发送一条测试请求
