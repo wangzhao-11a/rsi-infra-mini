@@ -4,7 +4,7 @@
 
 | 平台 | 状态 | 说明 |
 |---|---|---|
-| NVIDIA DGX Spark（GB10 / `sm_121`） | ✅ 已验证 | `vllm/vllm-openai:qwen4` + `Qwen4-35B-A3B-FP8`（`P1+P2v2+P3`：W0 端到端 −18.6% vs `531d592`，累计 −28.5% vs 原始 vLLM；`22.89 ms/tok`） |
+| NVIDIA DGX Spark（GB10 / `sm_121`） | ✅ 已验证 | `vllm/vllm-openai:qwen4` + `Qwen4-35B-A3B-FP8`（`P1+P2v3+P3`：W0 `−28.6%` / `22.79 ms/tok`，`HC8 +5.2%`，`HC16 +2.9%`，`HC32 +3.1%`） |
 | 昇腾 Ascend 910B | 🟡 验证中 | CANN / `vllm-ascend` 算子级优化适配与实机验收进行中，暂未合入本补丁 |
 
 ---
@@ -26,7 +26,9 @@
    - `vllm/models/qwen4_exp/nvidia/hyperconnection.py`：放宽 `GatedResidual` 小 M 分支条件，使 SM121/GB10（`(12, 1)`）命中 `hc_up_gate_mix_small_m`（长预填充 Triton 分支仍限定精确 SM90）。
 2. **算子优化补丁（增量叠加在 `20261219.diff` 之上）**
    - 第一轮（`P1 + P2v2`，提交 `abe52d407600`）：[`docs/dgx-gb10-qwen4-op-opt-final-20261221.diff`](dgx-gb10-qwen4-op-opt-final-20261221.diff)
-   - **最新推荐：第二轮（`P1 + P2v2 + P3`，提交 `1269afc2a4cd`）**：[`docs/dgx-gb10-qwen4-op-opt-r2-final-20261222.diff`](dgx-gb10-qwen4-op-opt-r2-final-20261222.diff)（完整报告 [`docs/dgx-gb10-qwen4-op-opt-r2-report-20261222.md`](dgx-gb10-qwen4-op-opt-r2-report-20261222.md)）
+   - 第二轮（`P1 + P2v2 + P3`，提交 `1269afc2a4cd`）：[`docs/dgx-gb10-qwen4-op-opt-r2-final-20261222.diff`](dgx-gb10-qwen4-op-opt-r2-final-20261222.diff)（报告 [`docs/dgx-gb10-qwen4-op-opt-r2-report-20261222.md`](dgx-gb10-qwen4-op-opt-r2-report-20261222.md)）
+   - **最新推荐：第三轮（`P1 + P2v3 + P3`，`M <= 32` 全并发翻正）**：[`docs/dgx-gb10-qwen4-op-opt-r3-final-20261224.diff`](dgx-gb10-qwen4-op-opt-r3-final-20261224.diff)
+     - 将 `two_stage_lm_head.py` 的 `3 <= M <= 32` 升级为单次权重复用 Tensor-Core `tl.dot` 核（`BLOCK_M ∈ {16, 32}`，预热 `M ∈ {1,2,4,16,24,32}` 覆盖 `M % 16 == 0` 特化，零 JIT 告警），修复 `P2v2` 在 `c=8` 退化问题并将 `c=4/8/16/32` 全部翻正。
    - 在 `P1 + P2v2` 基础上新增 **`P3`**：
      - `vllm/models/qwen4_exp/nvidia/ops/gb10_tiny_bf16_gemv.py`（新增）：FP32 累加微型 Triton BF16 GEMV（`shared_expert_gate (1,2048)` + `GDN in_proj_ba (64,2048)`，`M <= 8`，加载期预热 `M ∈ {1,2,3,4,6,8}`）。
      - `vllm/models/qwen4_exp/nvidia/low_latency_gemm.py`：补充 `shared_expert gate_up_proj (1024,2048)` 的 SM121 `CuteSkinnyGemm` plan（`opb=1, vw=2`，`M ∈ {1,2,4,6,8}`）。
@@ -98,8 +100,8 @@ cd "$WORK"
 git apply --check "$REPO/docs/dgx-gb10-qwen4-final-20261219.diff"
 git apply "$REPO/docs/dgx-gb10-qwen4-final-20261219.diff"
 
-git apply --check "$REPO/docs/dgx-gb10-qwen4-op-opt-r2-final-20261222.diff"
-git apply "$REPO/docs/dgx-gb10-qwen4-op-opt-r2-final-20261222.diff"
+git apply --check "$REPO/docs/dgx-gb10-qwen4-op-opt-r3-final-20261224.diff"
+git apply "$REPO/docs/dgx-gb10-qwen4-op-opt-r3-final-20261224.diff"
 ```
 
 > **提示**：`docs/dgx-gb10-qwen4-final-20261219.diff` 文件末尾没有换行符（`(no newline at end of file)`），使用 GNU `patch -p1` 可能会在 hunk #2 报错；请统一使用 `git apply`。

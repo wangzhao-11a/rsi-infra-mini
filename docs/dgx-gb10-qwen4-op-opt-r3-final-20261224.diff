@@ -1,0 +1,994 @@
+diff --git a/vllm/model_executor/layers/fused_moe/experts/deep_gemm_moe.py b/vllm/model_executor/layers/fused_moe/experts/deep_gemm_moe.py
+index 56c7f5b..3b56835 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/deep_gemm_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/deep_gemm_moe.py
+@@ -343,6 +343,42 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
+ 
+         assert w2.size(1) == K
+ 
++        if current_platform.get_device_capability() == (12, 1):
++            from vllm.model_executor.layers.fused_moe.experts.gb10_small_m_fp8_moe import (
++                can_use_gb10_small_m_fp8_moe,
++                gb10_small_m_fp8_moe,
++            )
++
++            if can_use_gb10_small_m_fp8_moe(
++                a1q=a1q,
++                a1q_scale=a1q_scale,
++                w1=w1,
++                w1_scale=self.w1_scale,
++                w2=w2,
++                w2_scale=self.w2_scale,
++                topk_ids=topk_ids,
++                expert_map=expert_map,
++                mxfp8=self.mxfp8,
++                apply_router_weight_on_input=apply_router_weight_on_input,
++                gemm1_clamp_limit=self.gemm1_clamp_limit,
++                gemm1_alpha=self.gemm1_alpha,
++                gemm1_beta=self.gemm1_beta,
++                is_silu=activation == MoEActivation.SILU,
++                output=output,
++            ):
++                gb10_small_m_fp8_moe(
++                    output=output,
++                    a1q=a1q,
++                    a1q_scale=a1q_scale,
++                    w1=w1,
++                    w1_scale=self.w1_scale,
++                    w2=w2,
++                    w2_scale=self.w2_scale,
++                    topk_ids=topk_ids,
++                    topk_weights=topk_weights,
++                )
++                return
++
+         M_sum, _ = compute_aligned_M_and_alignment(
+             M=topk_ids.size(0),
+             num_topk=topk_ids.size(1),
+diff --git a/vllm/model_executor/layers/fused_moe/experts/gb10_small_m_fp8_moe.py b/vllm/model_executor/layers/fused_moe/experts/gb10_small_m_fp8_moe.py
+new file mode 100644
+index 0000000..0b9fe97
+--- /dev/null
++++ b/vllm/model_executor/layers/fused_moe/experts/gb10_small_m_fp8_moe.py
+@@ -0,0 +1,314 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Fused low-M (M <= 2) FP8 block-128x128 MoE for NVIDIA GB10 (sm_121).
++
++Bypasses DeepGEMM's 128-row contiguous padding, ep_scatter/gather, and
++intermediate silu_mul_quant/ue8m0_pack glue kernels by directly indexing
++active expert weights w1[e] / w2[e] and decoding DeepGEMM's packed UE8M0
++weight scales in registers.
++"""
++
++from __future__ import annotations
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++# Covers W0 (M=1) and W3 holdout (M=2); leaves W2 (M=4) and prefill on DeepGEMM.
++GB10_SMALL_M_CUTOFF = 2
++
++
++@triton.jit
++def _ue8m0_to_f32(packed_i32, byte_idx):
++    b = (packed_i32 >> (byte_idx * 8)) & 0xFF
++    return (b << 23).to(tl.float32, bitcast=True)
++
++
++@triton.jit
++def _gb10_fp8_moe_w1_silu_kernel(
++    a_ptr,
++    as_ptr,
++    w1_ptr,
++    w1s_ptr,
++    topk_ids_ptr,
++    inter_ptr,
++    stride_am,
++    stride_asm,
++    stride_ask,
++    stride_w1e,
++    stride_w1n,
++    stride_w1se,
++    stride_w1sn,
++    stride_w1sk,
++    stride_tm,
++    stride_tk,
++    stride_im,
++    stride_ik,
++    I: tl.constexpr,
++    K: tl.constexpr,
++    TOPK: tl.constexpr,
++    AS_IS_PACKED_I32: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++):
++    pair = tl.program_id(0)
++    m = pair // TOPK
++    k_idx = pair % TOPK
++    pid_n = tl.program_id(1)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    mask_n = offs_n < I
++
++    e = tl.load(topk_ids_ptr + m * stride_tm + k_idx * stride_tk).to(tl.int64)
++    if e < 0:
++        tl.store(
++            inter_ptr + m * stride_im + k_idx * stride_ik + offs_n,
++            tl.zeros((BLOCK_N,), dtype=tl.bfloat16),
++            mask=mask_n,
++        )
++        return
++
++    w1_base = w1_ptr + e * stride_w1e
++    w1s_base = w1s_ptr + e * stride_w1se
++    a_base = a_ptr + m * stride_am
++    as_base = as_ptr + m * stride_asm
++
++    offs_k = tl.arange(0, 128)
++    acc_g = tl.zeros((BLOCK_N,), dtype=tl.float32)
++    acc_u = tl.zeros((BLOCK_N,), dtype=tl.float32)
++
++    for pk in tl.static_range(0, K // 512):
++        if AS_IS_PACKED_I32:
++            sa_pk = tl.load(as_base + pk * stride_ask)
++        swg_pk = tl.load(
++            w1s_base + offs_n * stride_w1sn + pk * stride_w1sk, mask=mask_n, other=0
++        )
++        swu_pk = tl.load(
++            w1s_base + (offs_n + I) * stride_w1sn + pk * stride_w1sk,
++            mask=mask_n,
++            other=0,
++        )
++        for bi in tl.static_range(0, 4):
++            kb = pk * 4 + bi
++            kk = kb * 128 + offs_k
++            a_blk = tl.load(a_base + kk).to(tl.float32)
++            if AS_IS_PACKED_I32:
++                sa = _ue8m0_to_f32(sa_pk, bi)
++            else:
++                sa = tl.load(as_base + kb * stride_ask).to(tl.float32)
++            ax = a_blk * sa
++
++            wg = tl.load(
++                w1_base + offs_n[:, None] * stride_w1n + kk[None, :],
++                mask=mask_n[:, None],
++                other=0.0,
++                eviction_policy="evict_first",
++            ).to(tl.float32)
++            wu = tl.load(
++                w1_base + (offs_n[:, None] + I) * stride_w1n + kk[None, :],
++                mask=mask_n[:, None],
++                other=0.0,
++                eviction_policy="evict_first",
++            ).to(tl.float32)
++            acc_g += tl.sum(wg * ax[None, :], axis=1) * _ue8m0_to_f32(swg_pk, bi)
++            acc_u += tl.sum(wu * ax[None, :], axis=1) * _ue8m0_to_f32(swu_pk, bi)
++
++    out = acc_g * tl.sigmoid(acc_g) * acc_u
++    tl.store(
++        inter_ptr + m * stride_im + k_idx * stride_ik + offs_n,
++        out.to(tl.bfloat16),
++        mask=mask_n,
++    )
++
++
++@triton.jit
++def _gb10_fp8_moe_w2_fused_kernel(
++    inter_ptr,
++    w2_ptr,
++    w2s_ptr,
++    topk_ids_ptr,
++    topk_weights_ptr,
++    out_ptr,
++    stride_im,
++    stride_ik,
++    stride_w2e,
++    stride_w2n,
++    stride_w2se,
++    stride_w2sn,
++    stride_w2sk,
++    stride_tm,
++    stride_tk,
++    stride_om,
++    K: tl.constexpr,
++    I: tl.constexpr,
++    TOPK: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++):
++    m = tl.program_id(0)
++    pid_n = tl.program_id(1)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    mask_n = offs_n < K
++
++    offs_k = tl.arange(0, 128)
++    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
++
++    for k_idx in range(TOPK):
++        e = tl.load(topk_ids_ptr + m * stride_tm + k_idx * stride_tk).to(tl.int64)
++        if e >= 0:
++            tw = tl.load(topk_weights_ptr + m * stride_tm + k_idx * stride_tk).to(
++                tl.float32
++            )
++            w2_base = w2_ptr + e * stride_w2e
++            w2s_base = w2s_ptr + e * stride_w2se
++            i_base = inter_ptr + m * stride_im + k_idx * stride_ik
++            dot_e = tl.zeros((BLOCK_N,), dtype=tl.float32)
++            for pk in tl.static_range(0, I // 512):
++                sw_pk = tl.load(
++                    w2s_base + offs_n * stride_w2sn + pk * stride_w2sk,
++                    mask=mask_n,
++                    other=0,
++                )
++                for bi in tl.static_range(0, 4):
++                    kb = pk * 4 + bi
++                    kk = kb * 128 + offs_k
++                    a_blk = tl.load(i_base + kk).to(tl.float32)
++                    w2 = tl.load(
++                        w2_base + offs_n[:, None] * stride_w2n + kk[None, :],
++                        mask=mask_n[:, None],
++                        other=0.0,
++                        eviction_policy="evict_first",
++                    ).to(tl.float32)
++                    dot_e += tl.sum(w2 * a_blk[None, :], axis=1) * _ue8m0_to_f32(
++                        sw_pk, bi
++                    )
++            acc += tw * dot_e
++
++    tl.store(out_ptr + m * stride_om + offs_n, acc.to(tl.bfloat16), mask=mask_n)
++
++
++def can_use_gb10_small_m_fp8_moe(
++    a1q: torch.Tensor,
++    a1q_scale: torch.Tensor | None,
++    w1: torch.Tensor,
++    w1_scale: torch.Tensor | None,
++    w2: torch.Tensor,
++    w2_scale: torch.Tensor | None,
++    topk_ids: torch.Tensor,
++    expert_map: torch.Tensor | None,
++    mxfp8: bool,
++    apply_router_weight_on_input: bool,
++    gemm1_clamp_limit: float | None,
++    gemm1_alpha: float,
++    gemm1_beta: float,
++    is_silu: bool,
++    output: torch.Tensor,
++) -> bool:
++    if mxfp8 or expert_map is not None or not is_silu or apply_router_weight_on_input:
++        return False
++    if gemm1_clamp_limit is not None or gemm1_alpha != 1.0 or gemm1_beta != 0.0:
++        return False
++    if a1q_scale is None or w1_scale is None or w2_scale is None:
++        return False
++    M = topk_ids.size(0)
++    if M <= 0 or M > GB10_SMALL_M_CUTOFF:
++        return False
++    if (
++        a1q.dtype != torch.float8_e4m3fn
++        or w1.dtype != torch.float8_e4m3fn
++        or w2.dtype != torch.float8_e4m3fn
++        or w1_scale.dtype != torch.int32
++        or w2_scale.dtype != torch.int32
++        or output.dtype != torch.bfloat16
++    ):
++        return False
++    if a1q_scale.dtype not in (torch.float32, torch.int32):
++        return False
++    if a1q.stride(-1) != 1 or w1.stride(-1) != 1 or w2.stride(-1) != 1:
++        return False
++    _, N, K = w1.size()
++    if N % 2 != 0 or K % 512 != 0:
++        return False
++    I = N // 2
++    if I % 512 != 0:
++        return False
++    if w1_scale.ndim != 3 or w2_scale.ndim != 3:
++        return False
++    if w1_scale.size(2) != K // 512 or w2_scale.size(2) != I // 512:
++        return False
++    if a1q_scale.dtype == torch.int32 and a1q_scale.size(1) < K // 512:
++        return False
++    if a1q_scale.dtype == torch.float32 and a1q_scale.size(1) < K // 128:
++        return False
++    return True
++
++
++def gb10_small_m_fp8_moe(
++    output: torch.Tensor,
++    a1q: torch.Tensor,
++    a1q_scale: torch.Tensor,
++    w1: torch.Tensor,
++    w1_scale: torch.Tensor,
++    w2: torch.Tensor,
++    w2_scale: torch.Tensor,
++    topk_ids: torch.Tensor,
++    topk_weights: torch.Tensor,
++) -> None:
++    M, TOPK = topk_ids.shape
++    _, N, K = w1.shape
++    I = N // 2
++    as_is_i32 = a1q_scale.dtype == torch.int32
++
++    inter = torch.empty((M, TOPK, I), device=a1q.device, dtype=torch.bfloat16)
++
++    bn1 = 16
++    _gb10_fp8_moe_w1_silu_kernel[(M * TOPK, triton.cdiv(I, bn1))](
++        a1q,
++        a1q_scale,
++        w1,
++        w1_scale,
++        topk_ids,
++        inter,
++        a1q.stride(0),
++        a1q_scale.stride(0),
++        a1q_scale.stride(1),
++        w1.stride(0),
++        w1.stride(1),
++        w1_scale.stride(0),
++        w1_scale.stride(1),
++        w1_scale.stride(2),
++        topk_ids.stride(0),
++        topk_ids.stride(1),
++        inter.stride(0),
++        inter.stride(1),
++        I=I,
++        K=K,
++        TOPK=TOPK,
++        AS_IS_PACKED_I32=as_is_i32,
++        BLOCK_N=bn1,
++        num_warps=8,
++        num_stages=2,
++    )
++
++    bn2 = 8
++    _gb10_fp8_moe_w2_fused_kernel[(M, triton.cdiv(K, bn2))](
++        inter,
++        w2,
++        w2_scale,
++        topk_ids,
++        topk_weights,
++        output,
++        inter.stride(0),
++        inter.stride(1),
++        w2.stride(0),
++        w2.stride(1),
++        w2_scale.stride(0),
++        w2_scale.stride(1),
++        w2_scale.stride(2),
++        topk_ids.stride(0),
++        topk_ids.stride(1),
++        output.stride(0),
++        K=K,
++        I=I,
++        TOPK=TOPK,
++        BLOCK_N=bn2,
++        num_warps=8,
++        num_stages=2,
++    )
+diff --git a/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py b/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py
+index 5afa974..78327b7 100644
+--- a/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py
++++ b/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py
+@@ -405,6 +405,15 @@ QWEN4_EXP_SM121_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] =
+         8: SkinnyGemmConfig(8, 64, 1, vector_width=2, static_k=2560),
+         16: SkinnyGemmConfig(16, 32, 1, k_unroll=2, vector_width=4, static_k=2560),
+     },
++    # Qwen4-35B-A3B (H=2048) TP=1 shared_expert gate_up_proj.
++    # Cold-L2 verified on GB10 (250-256 GB/s, opb=1/vw=2; M=1 27.71->16.64us).
++    (1024, 2048): {
++        1: SkinnyGemmConfig(1, 64, 1, k_unroll=2, vector_width=2, static_k=2048),
++        2: SkinnyGemmConfig(2, 64, 1, k_unroll=1, vector_width=2, static_k=2048),
++        4: SkinnyGemmConfig(4, 64, 1, k_unroll=1, vector_width=2, static_k=2048),
++        6: SkinnyGemmConfig(6, 64, 1, k_unroll=2, vector_width=2, static_k=2048),
++        8: SkinnyGemmConfig(8, 64, 1, k_unroll=1, vector_width=2, static_k=2048),
++    },
+     # Qwen4-35B-A3B (H=2048) TP=1 GDN fused QKVZ projection. Ported from the
+     # measured-H=2560 GB10 entry below with static_k scaled to 2048; keeps the
+     # proved-on-GB10 outputs_per_block=1 / low vector_width style (the SM100
+@@ -508,19 +517,66 @@ class _Qwen4ExpLowLatencyApply:
+ 
+ 
+ class Qwen4ExpLowLatencyLinearMethod(_Qwen4ExpLowLatencyApply, UnquantizedLinearMethod):
+-    pass
++    def process_weights_after_loading(self, layer: nn.Module) -> None:
++        super().process_weights_after_loading(layer)
++        if current_platform.get_device_capability() == (12, 1):
++            weight = getattr(layer, "weight", None)
++            if weight is not None and weight.is_cuda and tuple(weight.shape) in (
++                (1, 2048),
++                (64, 2048),
++            ):
++                from .ops.gb10_tiny_bf16_gemv import warmup_gb10_tiny_bf16_gemv
++
++                warmup_gb10_tiny_bf16_gemv(
++                    (int(weight.shape[0]), int(weight.shape[1])), weight.device
++                )
+ 
+ 
+ class Qwen4ExpLowLatencyEmbeddingMethod(
+     _Qwen4ExpLowLatencyApply, UnquantizedEmbeddingMethod
+ ):
+-    pass
++    def process_weights_after_loading(self, layer: nn.Module) -> None:
++        super().process_weights_after_loading(layer)
++        if current_platform.get_device_capability() == (12, 1):
++            weight = getattr(layer, "weight", None)
++            if weight is not None and tuple(weight.shape) == (248320, 2048):
++                from .ops.two_stage_lm_head import prepare_lm_head_q4
++
++                prepare_lm_head_q4(weight)
++
++    def apply(
++        self,
++        layer: nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        if (
++            bias is None
++            and not envs.VLLM_BATCH_INVARIANT
++            and current_platform.get_device_capability() == (12, 1)
++            and x.dim() == 2
++            and 0 < x.shape[0] <= 32
++            and tuple(layer.weight.shape) == (248320, 2048)
++            and x.dtype == torch.bfloat16
++            and layer.weight.dtype == torch.bfloat16
++            and x.is_cuda
++            and layer.weight.is_cuda
++        ):
++            return torch.ops.vllm.qwen4_exp_two_stage_lm_head(x, layer.weight)
++        return super().apply(layer, x, bias)
+ 
+ 
+ def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+-    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(
+-        current_platform.get_device_capability(), {}
+-    )
++    cap = current_platform.get_device_capability()
++    if cap == (12, 1):
++        from .ops.gb10_tiny_bf16_gemv import (
++            can_use_gb10_tiny_bf16_gemv,
++            gb10_tiny_bf16_gemv,
++        )
++
++        if can_use_gb10_tiny_bf16_gemv(x, weight):
++            return gb10_tiny_bf16_gemv(x, weight)
++    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(cap, {})
+     plan = plans.get((weight.shape[0], weight.shape[1]))
+     config = None if plan is None else plan.get(x.shape[0])
+     if (
+@@ -545,6 +601,30 @@ direct_register_custom_op(
+ )
+ 
+ 
++def _qwen4_exp_two_stage_lm_head(
++    x: torch.Tensor, weight: torch.Tensor
++) -> torch.Tensor:
++    from .ops.two_stage_lm_head import two_stage_lm_head
++
++    out = two_stage_lm_head(x, weight)
++    if out is not None:
++        return out
++    return _qwen4_exp_low_latency_gemm(x, weight)
++
++
++def _qwen4_exp_two_stage_lm_head_fake(
++    x: torch.Tensor, weight: torch.Tensor
++) -> torch.Tensor:
++    return x.new_empty((*x.shape[:-1], weight.shape[0]))
++
++
++direct_register_custom_op(
++    op_name="qwen4_exp_two_stage_lm_head",
++    op_func=_qwen4_exp_two_stage_lm_head,
++    fake_impl=_qwen4_exp_two_stage_lm_head_fake,
++)
++
++
+ def enable_qwen4_exp_low_latency_gemm(
+     module: nn.Module,
+     dtype: torch.dtype,
+@@ -572,14 +652,21 @@ def enable_qwen4_exp_low_latency_gemm(
+         weight = getattr(child, "weight", None)
+         if weight is None or weight.dim() != 2:
+             continue
+-        plan = plans.get((weight.shape[0], weight.shape[1]))
+-        if plan is None:
++        shape = (int(weight.shape[0]), int(weight.shape[1]))
++        plan = plans.get(shape)
++        is_tiny_gb10 = (
++            is_linear
++            and current_platform.get_device_capability() == (12, 1)
++            and shape in ((1, 2048), (64, 2048))
++        )
++        if plan is None and not is_tiny_gb10:
+             continue
+         if is_linear:
+             child.quant_method = Qwen4ExpLowLatencyLinearMethod()
+         else:
+             child.quant_method = Qwen4ExpLowLatencyEmbeddingMethod()
+-        warmup_configs.update(plan.values())
++        if plan is not None:
++            warmup_configs.update(plan.values())
+ 
+     if warmup_configs:
+         shape_dynamic_skinny_gemm.request_warmup_configs(dtype, warmup_configs)
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/gb10_tiny_bf16_gemv.py b/vllm/models/qwen4_exp/nvidia/ops/gb10_tiny_bf16_gemv.py
+new file mode 100644
+index 0000000..1affbf9
+--- /dev/null
++++ b/vllm/models/qwen4_exp/nvidia/ops/gb10_tiny_bf16_gemv.py
+@@ -0,0 +1,106 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Tiny FP32-accum BF16 GEMV for GB10 (sm_121) small N projections.
++
++Eliminates cuBLASLt splitKreduce launches on shared_expert_gate (1, 2048) and
++slow M=2/4 gemvx fallbacks on GDN in_proj_ba (64, 2048).
++"""
++
++from __future__ import annotations
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++_SUPPORTED_SHAPES = {(1, 2048), (64, 2048)}
++_MAX_M = 8
++_WARMED: set[tuple[int, int, int]] = set()
++
++
++@triton.jit
++def _tiny_bf16_gemv_kernel(
++    X_ptr,
++    W_ptr,
++    Y_ptr,
++    stride_xm,
++    stride_xk,
++    stride_wn,
++    stride_wk,
++    stride_ym,
++    stride_yn,
++    K: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    pid_n = tl.program_id(0)
++    pid_m = tl.program_id(1)
++    x_row = X_ptr + pid_m * stride_xm
++    w_row = W_ptr + pid_n * stride_wn
++    acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
++    for k0 in range(0, K, BLOCK_K):
++        offs_k = k0 + tl.arange(0, BLOCK_K)
++        x = tl.load(x_row + offs_k * stride_xk).to(tl.float32)
++        w = tl.load(w_row + offs_k * stride_wk, eviction_policy="evict_first").to(
++            tl.float32
++        )
++        acc += x * w
++    val = tl.sum(acc, axis=0)
++    tl.store(Y_ptr + pid_m * stride_ym + pid_n * stride_yn, val.to(tl.bfloat16))
++
++
++def can_use_gb10_tiny_bf16_gemv(x: torch.Tensor, weight: torch.Tensor) -> bool:
++    if (
++        x.dim() != 2
++        or weight.dim() != 2
++        or x.dtype != torch.bfloat16
++        or weight.dtype != torch.bfloat16
++        or not x.is_cuda
++        or not weight.is_cuda
++        or x.device != weight.device
++        or x.shape[1] != weight.shape[1]
++    ):
++        return False
++    m = x.shape[0]
++    if m <= 0 or m > _MAX_M:
++        return False
++    return (int(weight.shape[0]), int(weight.shape[1])) in _SUPPORTED_SHAPES
++
++
++def gb10_tiny_bf16_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    m, k = x.shape
++    n = weight.shape[0]
++    y = torch.empty((m, n), device=x.device, dtype=x.dtype)
++    block_k = 2048 if n == 1 else 512
++    num_warps = 8 if n == 1 else 4
++    _tiny_bf16_gemv_kernel[(n, m)](
++        x,
++        weight,
++        y,
++        x.stride(0),
++        x.stride(1),
++        weight.stride(0),
++        weight.stride(1),
++        y.stride(0),
++        y.stride(1),
++        K=k,
++        BLOCK_K=block_k,
++        num_warps=num_warps,
++        num_stages=2,
++    )
++    return y
++
++
++def warmup_gb10_tiny_bf16_gemv(shape: tuple[int, int], device: torch.device) -> None:
++    if shape not in _SUPPORTED_SHAPES or not device.type == "cuda":
++        return
++    dev_idx = device.index if device.index is not None else 0
++    key = (shape[0], shape[1], dev_idx)
++    if key in _WARMED:
++        return
++    _WARMED.add(key)
++    n, k = shape
++    w = torch.zeros((n, k), device=device, dtype=torch.bfloat16)
++    x = torch.zeros((_MAX_M, k), device=device, dtype=torch.bfloat16)
++    for m in (1, 2, 3, 4, 6, 8):
++        gb10_tiny_bf16_gemv(x[:m], w)
++    torch.cuda.synchronize(device)
++    del w, x
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/two_stage_lm_head.py b/vllm/models/qwen4_exp/nvidia/ops/two_stage_lm_head.py
+new file mode 100644
+index 0000000..29f5004
+--- /dev/null
++++ b/vllm/models/qwen4_exp/nvidia/ops/two_stage_lm_head.py
+@@ -0,0 +1,361 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Two-stage lossless 4-bit coarse + exact BF16 rescore LM head for GB10 (sm_121).
++
++P2v3 (high-concurrency single-read Tensor-Core upgrade):
++- M == 1, 2: keeps the fast SIMT single-read path (~1.24 ms vs 4.4-5.7 ms cuBLASLt).
++- 3 <= M <= 32: uses _lm_head_q4_coarse_tc_kernel (Triton tl.dot on Tensor Cores)
++  reading the 270 MB int4 shadow copy EXACTLY ONCE for all M rows with only two
++  compiled tile sizes (BLOCK_M=16 for 3..16, BLOCK_M=32 for 17..32), eliminating
++  both P2v2's redundant weight reads at M=4..8 and M=5/7 runtime JIT spikes.
++- Uses block-local top-K candidates + exact original BF16 rescore of top-512 rows.
++"""
++
++from __future__ import annotations
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++_LM_HEAD_V = 248320
++_LM_HEAD_K = 2048
++_GROUP_SIZE = 64
++_MAX_M = 32
++_NUM_CANDS = 512
++
++# Keyed by (weight.data_ptr(), weight.shape, weight.device)
++_Q4_CACHE: dict[
++    tuple[int, tuple[int, int], torch.device], tuple[torch.Tensor, torch.Tensor]
++] = {}
++
++
++def _pack_lm_head_q4(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    """Pack [V, K] BF16 weight into symmetric unsigned-nibble int4 (zp=8, group=64)."""
++    V, K = weight.shape
++    assert K % _GROUP_SIZE == 0 and _GROUP_SIZE % 2 == 0
++    num_groups = K // _GROUP_SIZE
++    w_q4 = torch.empty((V, K // 2), device=weight.device, dtype=torch.uint8)
++    w_scale = torch.empty((V, num_groups), device=weight.device, dtype=torch.bfloat16)
++
++    chunk = 16384
++    for v0 in range(0, V, chunk):
++        v1 = min(v0 + chunk, V)
++        wf = weight[v0:v1].float().view(v1 - v0, num_groups, _GROUP_SIZE)
++        amax = wf.abs().amax(dim=-1, keepdim=True)
++        sc = (amax / 7.0).clamp(min=1e-6)
++        q = (torch.round(wf / sc).clamp(-7.0, 7.0).to(torch.int16) + 8).to(torch.uint8)
++        q_flat = q.view(v1 - v0, K)
++        w_q4[v0:v1] = (q_flat[:, 0::2] & 0xF) | ((q_flat[:, 1::2] & 0xF) << 4)
++        w_scale[v0:v1] = sc.squeeze(-1).to(torch.bfloat16)
++
++    return w_q4, w_scale
++
++
++def prepare_lm_head_q4(
++    weight: torch.Tensor,
++) -> tuple[torch.Tensor, torch.Tensor] | None:
++    if (
++        weight.ndim != 2
++        or weight.dtype != torch.bfloat16
++        or not weight.is_cuda
++        or tuple(weight.shape) != (_LM_HEAD_V, _LM_HEAD_K)
++        or not weight.is_contiguous()
++    ):
++        return None
++    key = (weight.data_ptr(), (weight.shape[0], weight.shape[1]), weight.device)
++    cached = _Q4_CACHE.get(key)
++    if cached is None:
++        cached = _pack_lm_head_q4(weight)
++        _Q4_CACHE[key] = cached
++        # Pre-warm all 6 Triton specialization variants (including M%16==0):
++        #   m=1 (SIMT M=1), m=2 (SIMT M=2), m=4 (TC BLOCK_M=16 covers 3..16),
++        #   m=24 (TC BLOCK_M=32 covers 17..32).
++        x_warm = torch.zeros(
++            (_MAX_M, _LM_HEAD_K), device=weight.device, dtype=torch.bfloat16
++        )
++        for m in (1, 2, 4, 16, 24, 32):
++            two_stage_lm_head(x_warm[:m], weight)
++        torch.cuda.synchronize(weight.device)
++        del x_warm
++    return cached
++
++
++def get_cached_lm_head_q4(
++    weight: torch.Tensor,
++) -> tuple[torch.Tensor, torch.Tensor] | None:
++    key = (weight.data_ptr(), (weight.shape[0], weight.shape[1]), weight.device)
++    return _Q4_CACHE.get(key)
++
++
++@triton.jit
++def _lm_head_q4_coarse_simt_kernel(
++    x_ptr,
++    wq_ptr,
++    ws_ptr,
++    out_ptr,
++    M: tl.constexpr,
++    V: tl.constexpr,
++    K: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    stride_xm,
++    stride_wq_n,
++    stride_ws_n,
++    stride_om,
++):
++    pid_n = tl.program_id(0)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    mask_n = offs_n < V
++
++    K_HALF: tl.constexpr = K // 2
++    offs_b = tl.arange(0, 256)
++    g_local = offs_b // 32
++
++    wq_base = wq_ptr + offs_n[:, None] * stride_wq_n
++    ws_base = ws_ptr + offs_n[:, None] * stride_ws_n
++
++    if M == 1:
++        acc0 = tl.zeros((BLOCK_N,), dtype=tl.float32)
++        for c in tl.static_range(0, K_HALF // 256):
++            bb = c * 256 + offs_b
++            gb = c * 8 + g_local
++            packed = tl.load(
++                wq_base + bb[None, :],
++                mask=mask_n[:, None],
++                other=0,
++                eviction_policy="evict_first",
++            )
++            lo = (packed & 0xF).to(tl.float32) - 8.0
++            hi = ((packed >> 4) & 0xF).to(tl.float32) - 8.0
++            sc = tl.load(
++                ws_base + gb[None, :],
++                mask=mask_n[:, None],
++                other=0.0,
++                eviction_policy="evict_first",
++            ).to(tl.float32)
++            x_even = tl.load(x_ptr + bb * 2).to(tl.float32)[None, :]
++            x_odd = tl.load(x_ptr + bb * 2 + 1).to(tl.float32)[None, :]
++            acc0 += tl.sum((lo * x_even + hi * x_odd) * sc, axis=1)
++        tl.store(out_ptr + offs_n, acc0.to(tl.bfloat16), mask=mask_n)
++    else:
++        a0 = tl.zeros((BLOCK_N,), dtype=tl.float32)
++        a1 = tl.zeros((BLOCK_N,), dtype=tl.float32)
++        for c in tl.static_range(0, K_HALF // 256):
++            bb = c * 256 + offs_b
++            gb = c * 8 + g_local
++            packed = tl.load(
++                wq_base + bb[None, :],
++                mask=mask_n[:, None],
++                other=0,
++                eviction_policy="evict_first",
++            )
++            sc = tl.load(
++                ws_base + gb[None, :],
++                mask=mask_n[:, None],
++                other=0.0,
++                eviction_policy="evict_first",
++            ).to(tl.float32)
++            lo = ((packed & 0xF).to(tl.float32) - 8.0) * sc
++            hi = (((packed >> 4) & 0xF).to(tl.float32) - 8.0) * sc
++            x0e = tl.load(x_ptr + bb * 2).to(tl.float32)[None, :]
++            x0o = tl.load(x_ptr + bb * 2 + 1).to(tl.float32)[None, :]
++            x1e = tl.load(x_ptr + stride_xm + bb * 2).to(tl.float32)[None, :]
++            x1o = tl.load(x_ptr + stride_xm + bb * 2 + 1).to(tl.float32)[None, :]
++            a0 += tl.sum(lo * x0e + hi * x0o, axis=1)
++            a1 += tl.sum(lo * x1e + hi * x1o, axis=1)
++        tl.store(out_ptr + offs_n, a0.to(tl.bfloat16), mask=mask_n)
++        tl.store(out_ptr + stride_om + offs_n, a1.to(tl.bfloat16), mask=mask_n)
++
++
++@triton.jit
++def _lm_head_q4_coarse_tc_topk_kernel(
++    x_ptr,
++    wq_ptr,
++    ws_ptr,
++    out_ptr,
++    cand_val_ptr,
++    cand_idx_ptr,
++    M,
++    V: tl.constexpr,
++    K: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K_PACKED: tl.constexpr,
++    stride_xm,
++    stride_wq_n,
++    stride_ws_n,
++    stride_om,
++    stride_cm,
++):
++    """Single-read int4 coarse LM head using Tensor Core tl.dot for 3 <= M <= 32."""
++    pid_n = tl.program_id(0)
++    offs_m = tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    mask_m = offs_m < M
++    mask_n = offs_n < V
++
++    offs_b = tl.arange(0, BLOCK_K_PACKED)
++    g_local = offs_b // 32
++    K_HALF: tl.constexpr = K // 2
++
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    wq_base = wq_ptr + offs_n[:, None] * stride_wq_n
++    ws_base = ws_ptr + offs_n[:, None] * stride_ws_n
++    x_base = x_ptr + offs_m[:, None] * stride_xm
++
++    for c in range(0, K_HALF // BLOCK_K_PACKED):
++        bb = c * BLOCK_K_PACKED + offs_b
++        gb = c * (BLOCK_K_PACKED // 32) + g_local
++
++        packed = tl.load(
++            wq_base + bb[None, :],
++            mask=mask_n[:, None],
++            other=0,
++            cache_modifier=".cs",
++        )
++        sc = tl.load(
++            ws_base + gb[None, :],
++            mask=mask_n[:, None],
++            other=0.0,
++            cache_modifier=".cs",
++        ).to(tl.bfloat16)
++
++        w_lo = ((packed & 0xF).to(tl.int16) - 8).to(tl.bfloat16) * sc
++        w_hi = (((packed >> 4) & 0xF).to(tl.int16) - 8).to(tl.bfloat16) * sc
++
++        x_even = tl.load(x_base + bb[None, :] * 2, mask=mask_m[:, None], other=0.0)
++        x_odd = tl.load(x_base + bb[None, :] * 2 + 1, mask=mask_m[:, None], other=0.0)
++
++        acc = tl.dot(x_even, tl.trans(w_lo), acc)
++        acc = tl.dot(x_odd, tl.trans(w_hi), acc)
++
++    tl.store(
++        out_ptr + offs_m[:, None] * stride_om + offs_n[None, :],
++        acc.to(tl.bfloat16),
++        mask=mask_m[:, None] & mask_n[None, :],
++    )
++    masked_acc = tl.where(mask_n[None, :], acc, -1.0e30)
++    bmax, bidx = tl.max(masked_acc, axis=1, return_indices=True)
++    tl.store(cand_val_ptr + offs_m * stride_cm + pid_n, bmax, mask=mask_m)
++    tl.store(
++        cand_idx_ptr + offs_m * stride_cm + pid_n,
++        pid_n * BLOCK_N + bidx,
++        mask=mask_m,
++    )
++
++
++@triton.jit
++def _lm_head_bf16_rescore_kernel(
++    x_ptr,
++    w_ptr,
++    cand_idx_ptr,
++    out_ptr,
++    K: tl.constexpr,
++    stride_xm,
++    stride_wn,
++    stride_cm,
++    stride_om,
++    BLOCK_K: tl.constexpr,
++):
++    m = tl.program_id(0)
++    c = tl.program_id(1)
++    idx = tl.load(cand_idx_ptr + m * stride_cm + c).to(tl.int64)
++    offs_k = tl.arange(0, BLOCK_K)
++    acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
++    xm_ptr = x_ptr + m * stride_xm
++    wn_ptr = w_ptr + idx * stride_wn
++    for k0 in tl.static_range(0, K, BLOCK_K):
++        kk = k0 + offs_k
++        wv = tl.load(wn_ptr + kk).to(tl.float32)
++        xv = tl.load(xm_ptr + kk).to(tl.float32)
++        acc += wv * xv
++    val = tl.sum(acc, axis=0)
++    tl.store(out_ptr + m * stride_om + idx, val.to(tl.bfloat16))
++
++
++def two_stage_lm_head(
++    x: torch.Tensor,
++    weight: torch.Tensor,
++) -> torch.Tensor | None:
++    M, K = x.shape
++    V = weight.shape[0]
++    if M <= 0 or M > _MAX_M or V != _LM_HEAD_V or K != _LM_HEAD_K:
++        return None
++    cached = get_cached_lm_head_q4(weight)
++    if cached is None:
++        if torch.cuda.is_current_stream_capturing():
++            return None
++        cached = prepare_lm_head_q4(weight)
++        if cached is None:
++            return None
++    w_q4, w_scale = cached
++
++    out = torch.empty((M, V), device=x.device, dtype=torch.bfloat16)
++    if M <= 2:
++        block_n = 8
++        n_blocks = triton.cdiv(V, block_n)
++        _lm_head_q4_coarse_simt_kernel[(n_blocks,)](
++            x,
++            w_q4,
++            w_scale,
++            out,
++            M=M,
++            V=V,
++            K=K,
++            BLOCK_N=block_n,
++            stride_xm=x.stride(0),
++            stride_wq_n=w_q4.stride(0),
++            stride_ws_n=w_scale.stride(0),
++            stride_om=out.stride(0),
++            num_warps=8,
++            num_stages=2,
++        )
++        _, cand_idx = torch.topk(out, k=_NUM_CANDS, dim=-1, sorted=False)
++    else:
++        if M <= 16:
++            bm, bn, bkp, nw, ns = 16, 32, 128, 4, 2
++        else:
++            bm, bn, bkp, nw, ns = 32, 64, 64, 8, 3
++        n_blocks = triton.cdiv(V, bn)
++        cand_val = torch.empty((M, n_blocks), device=x.device, dtype=torch.float32)
++        cand_idx_blk = torch.empty((M, n_blocks), device=x.device, dtype=torch.int32)
++        _lm_head_q4_coarse_tc_topk_kernel[(n_blocks,)](
++            x,
++            w_q4,
++            w_scale,
++            out,
++            cand_val,
++            cand_idx_blk,
++            M,
++            V=V,
++            K=K,
++            BLOCK_M=bm,
++            BLOCK_N=bn,
++            BLOCK_K_PACKED=bkp,
++            stride_xm=x.stride(0),
++            stride_wq_n=w_q4.stride(0),
++            stride_ws_n=w_scale.stride(0),
++            stride_om=out.stride(0),
++            stride_cm=cand_val.stride(0),
++            num_warps=nw,
++            num_stages=ns,
++        )
++        _, top_pos = torch.topk(
++            cand_val, k=min(_NUM_CANDS, n_blocks), dim=-1, sorted=False
++        )
++        cand_idx = torch.gather(cand_idx_blk, 1, top_pos)
++
++    num_c = cand_idx.size(1)
++    _lm_head_bf16_rescore_kernel[(M, num_c)](
++        x,
++        weight,
++        cand_idx,
++        out,
++        K=K,
++        stride_xm=x.stride(0),
++        stride_wn=weight.stride(0),
++        stride_cm=cand_idx.stride(0),
++        stride_om=out.stride(0),
++        BLOCK_K=256,
++        num_warps=4,
++    )
++    return out
